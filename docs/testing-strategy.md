@@ -226,7 +226,10 @@ rmdir "$short_tmp"
 ```
 
 El [workflow de qualitat](../.github/workflows/quality.yml) executa les mateixes
-quatre ordres que `pnpm validate`.
+quatre ordres que `pnpm validate`. El job `Validate` d'aquest workflow és el
+control obligatori abans del merge. El build no fiable de
+[previews](operations/previews.md) executa només `pnpm check:local` abans de
+construir l'artefacte.
 Si afegeixes o modifiques un recorregut E2E, executa'l localment; el hook ràpid
 no el substitueix.
 

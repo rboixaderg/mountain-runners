@@ -1925,3 +1925,102 @@ test("does not deadlock behind a newer album when a deferred admission fails", a
   assert.equal(queue.status(13), "pending");
   assert.equal(queue.readOffset(), 14);
 });
+
+test("acknowledges and queues new messages while an instruction is still running", async (t) => {
+  const { queue } = context(t);
+  const telegram = telegramStub({
+    batches: [
+      [instructionUpdate(10, 7)],
+      [instructionUpdate(11, 7), instructionUpdate(12, 8)],
+    ],
+  });
+  const pollForUpdates = telegram.getUpdates.bind(telegram);
+  telegram.getUpdates = async (options) => {
+    await new Promise((resolve) => setImmediate(resolve));
+    return pollForUpdates(options);
+  };
+  const controller = new AbortController();
+  const executed = [];
+  let running = 0;
+  let maximumRunning = 0;
+  let releaseFirst;
+  const firstReleased = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const bridge = bridgeFor({
+    queue,
+    telegram,
+    async runInstruction(request) {
+      running += 1;
+      maximumRunning = Math.max(maximumRunning, running);
+      executed.push(request);
+      if (request.updateIdentifier === 10) {
+        await firstReleased;
+      }
+      running -= 1;
+      if (executed.length === 3) {
+        controller.abort();
+      }
+      return { outcome: "answered", report: `fet ${request.updateIdentifier}` };
+    },
+  });
+
+  const service = bridge.run({ signal: controller.signal });
+  const acknowledgements = () =>
+    telegram.sent.filter((message) =>
+      message.text.startsWith("Instruction received."),
+    );
+  for (
+    let waited = 0;
+    waited < 200 && acknowledgements().length < 3;
+    waited += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  // The first instruction is still running, yet the later messages were
+  // admitted and acknowledged.
+  assert.equal(acknowledgements().length, 3);
+  assert.equal(queue.status(10), "running");
+  assert.equal(queue.status(11), "pending");
+  assert.equal(queue.status(12), "pending");
+  const firstTopic = executed[0].sessionKey;
+  assert.equal(queue.hasOtherInstructions(firstTopic, 10), true);
+  assert.equal(queue.hasUnsettledInstructions(firstTopic, 10), true);
+  assert.equal(queue.hasOtherInstructions(firstTopic, 11), true);
+  assert.equal(queue.isBlocked(), true);
+  assert.equal(queue.next(), null);
+
+  releaseFirst();
+  await service;
+
+  assert.deepEqual(
+    executed.map((request) => request.updateIdentifier),
+    [10, 11, 12],
+  );
+  assert.equal(maximumRunning, 1);
+  assert.equal(queue.hasOtherInstructions(firstTopic, 10), false);
+  assert.deepEqual(telegram.sent.map((message) => message.text).slice(-3), [
+    "fet 10",
+    "fet 11",
+    "fet 12",
+  ]);
+});
+
+test("stops both the polling and the execution loops on abort", async (t) => {
+  const { queue } = context(t);
+  const telegram = telegramStub({ batches: [] });
+  telegram.getUpdates = ({ signal }) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve([]), { once: true });
+    });
+  const controller = new AbortController();
+  const bridge = bridgeFor({ queue, telegram });
+
+  const service = bridge.run({ signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  controller.abort();
+  await service;
+
+  assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
