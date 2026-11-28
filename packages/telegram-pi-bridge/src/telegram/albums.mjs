@@ -28,7 +28,7 @@ const maximumPendingGroups = 200;
 const maximumUpdatesPerGroup = 20;
 
 export function sessionKeyOf(update) {
-  const message = update.message;
+  const message = update.message ?? update.callback_query?.message;
   const chatIdentifier = message?.chat?.id;
   const threadIdentifier = message?.message_thread_id;
   if (chatIdentifier === undefined || typeof threadIdentifier !== "number") {

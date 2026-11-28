@@ -26,6 +26,8 @@ import {
   formatMadridInstant,
   mergedReviewLineText,
   finishedTopicReport,
+  mergeCallbackActions,
+  mergeKeyboards,
   mergeReports,
   parseChangeSummary,
   fallbackTitle,
@@ -894,11 +896,11 @@ test("quotes line separators and redacts secrets in named paths", () => {
 test("pins the fixed copy of the merge confirmation and of a finished topic", () => {
   assert.equal(
     mergeReports.question,
-    "Segur que vols donar aquesta feina per acabada? Si confirmes, els canvis d'aquesta versió es fusionaran i es publicaran a producció si el desplegament acaba bé. Respon «Sí, a producció» a aquest missatge per confirmar.",
+    "Segur que vols donar aquesta feina per acabada? Si confirmes, els canvis d'aquesta versió es fusionaran i es publicaran a producció si el desplegament acaba bé. Prem «Sí, publicar a producció» per confirmar.",
   );
   assert.equal(
     mergeReports.invalidQuestion,
-    "Aquesta confirmació no és vàlida. No s'ha fusionat res. Torna a respondre «La feina està validada» a l'últim avís de la preview.",
+    "Aquesta confirmació no és vàlida. No s'ha fusionat res. Torna a prémer «Publicar al web» a l'últim avís de la preview.",
   );
   assert.equal(
     mergeReports.alreadyHandled,
@@ -916,11 +918,45 @@ test("pins the fixed copy of the merge confirmation and of a finished topic", ()
   );
 });
 
+test("the merge buttons carry one server action each and the fixed labels", () => {
+  assert.deepEqual(mergeKeyboards.notice, {
+    inline_keyboard: [
+      [
+        {
+          text: "Publicar al web",
+          callback_data: mergeCallbackActions.publish,
+        },
+      ],
+    ],
+  });
+  assert.deepEqual(mergeKeyboards.question, {
+    inline_keyboard: [
+      [
+        {
+          text: "Sí, publicar a producció",
+          callback_data: mergeCallbackActions.confirm,
+        },
+        { text: "Cancel·lar", callback_data: mergeCallbackActions.cancel },
+      ],
+    ],
+  });
+  assert.deepEqual(mergeKeyboards.removed, { inline_keyboard: [] });
+  for (const data of Object.values(mergeCallbackActions)) {
+    assert.ok(Buffer.byteLength(data) <= 64, data);
+  }
+  // A button never names a pull request or a commit.
+  for (const data of Object.values(mergeCallbackActions)) {
+    assert.doesNotMatch(data, /\d/u, data);
+  }
+});
+
 test("every merge refusal says that nothing was merged", () => {
   const target = { pullRequestNumber: 200, requestedNumber: 201 };
   for (const key of [
     "staleQuestion",
     "invalidQuestion",
+    "staleNotice",
+    "checksPending",
     "usage",
     "membershipRevoked",
     "membershipUnavailable",

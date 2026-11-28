@@ -29,6 +29,7 @@ import {
 } from "../repository/request-signal.mjs";
 import {
   maintainerAttentionAction,
+  mergeKeyboards,
   previewNotes,
   previewReports,
   previewUnconfirmedReason,
@@ -104,7 +105,7 @@ export function createPreviewRequests({
    * The identifier a later reply points at is what Telegram answered with: an
    * answer without a usable one leaves the notice delivered but unidentified.
    */
-  async function report(row, text, { signal, state, note }) {
+  async function report(row, text, { signal, state, note, replyMarkup }) {
     const { chatIdentifier, threadIdentifier } = parseSessionKey(
       row.session_key,
     );
@@ -121,6 +122,7 @@ export function createPreviewRequests({
         chatIdentifier,
         messageThreadIdentifier: threadIdentifier,
         text,
+        ...(replyMarkup === undefined ? {} : { replyMarkup }),
         signal,
       });
     } catch (error) {
@@ -283,6 +285,9 @@ export function createPreviewRequests({
             signal,
             state: "confirmed",
             note: previewNotes.confirmed({ ...target, origin }),
+            // «Publicar al web» is the only way to ask for the merge. The button
+            // carries one server action, never a pull request or a commit.
+            replyMarkup: mergeKeyboards.notice,
           },
         );
         if (notice === null) continue;

@@ -9,7 +9,6 @@ import { TopicJobStore } from "../repository/topic-job-store.mjs";
 import {
   finishedTopicReport,
   instructionReports,
-  mergeReports,
 } from "../policy/development.mjs";
 import { createMergeRequests } from "./merge-request.mjs";
 import { createTestProjectRunner } from "./test-support/project-runner.mjs";
@@ -693,7 +692,7 @@ test("routes a literal /merge command to the service before the model", async (c
   assert.equal(existsSync(join(paths.worktrees, "scratch-1001")), false);
 });
 
-test("only contextual replies reach the merge confirmation", async (context) => {
+test("buttons are decided by the service and text authorizes no merge", async (context) => {
   const paths = await fixture(context);
   const modelInstructions = [];
   mkdirSync(paths.state, { recursive: true });
@@ -701,6 +700,20 @@ test("only contextual replies reach the merge confirmation", async (context) => 
   context.after(() => store.close());
   const sessionKey = request().sessionKey;
   const sentQuestions = [];
+  const merges = [];
+  const pullRequest = {
+    state: "open",
+    htmlUrl: "https://github.com/rboixaderg/mountain-runners/pull/200",
+    headSha: "a".repeat(40),
+    headRepository: "rboixaderg/mountain-runners",
+    draft: false,
+    baseRef: "main",
+    mergeableState: "clean",
+    merged: false,
+    mergeCommitSha: null,
+    previewLabeled: true,
+    previewRevoked: false,
+  };
   const mergeConfirmation = createMergeRequests({
     store,
     findDeliveredPreview: (key) =>
@@ -727,19 +740,7 @@ test("only contextual replies reach the merge confirmation", async (context) => 
         ]);
       },
       async getPullRequest() {
-        return {
-          state: "open",
-          htmlUrl: "https://github.com/rboixaderg/mountain-runners/pull/200",
-          headSha: "a".repeat(40),
-          headRepository: "rboixaderg/mountain-runners",
-          draft: false,
-          baseRef: "main",
-          mergeableState: "clean",
-          merged: false,
-          mergeCommitSha: null,
-          previewLabeled: true,
-          previewRevoked: false,
-        };
+        return pullRequest;
       },
       async getCommitCheckRuns() {
         return [
@@ -749,6 +750,10 @@ test("only contextual replies reach the merge confirmation", async (context) => 
       async getCommitStatuses() {
         return [];
       },
+      async mergePullRequest({ number, sha }) {
+        merges.push({ number, sha });
+        return { mergeCommitSha: "b".repeat(40) };
+      },
     },
     repository: "rboixaderg/mountain-runners",
     requiredChecks: ["Validate"],
@@ -757,6 +762,7 @@ test("only contextual replies reach the merge confirmation", async (context) => 
         sentQuestions.push(message.text);
         return { message_id: 900 };
       },
+      async editMessageReplyMarkup() {},
     },
     retryDelayMilliseconds: 0,
   });
@@ -770,37 +776,82 @@ test("only contextual replies reach the merge confirmation", async (context) => 
     requestMergeConfirmation: mergeConfirmation,
   });
 
-  const outOfContextValidation = await runner(
-    request({
-      updateIdentifier: 11,
-      instruction: "La feina està validada",
-      replyMessageIdentifier: 801,
-    }),
-  );
-  assert.equal(outOfContextValidation.report, "Entesos.");
-  assert.deepEqual(modelInstructions, ["La feina està validada"]);
+  // A history of text replies to the notice and to the question authorizes
+  // nothing: each one is an ordinary turn of the model.
+  for (const instruction of ["La feina està validada", "Sí, a producció"]) {
+    const textTurn = await runner(
+      request({
+        updateIdentifier: 11,
+        instruction,
+        replyMessageIdentifier: 800,
+      }),
+    );
+    assert.equal(textTurn.outcome, "answered");
+    assert.equal(textTurn.report, "Entesos.");
+  }
+  assert.deepEqual(modelInstructions, [
+    "La feina està validada",
+    "Sí, a producció",
+  ]);
+  assert.equal(sentQuestions.length, 0);
+  assert.deepEqual(merges, []);
 
-  const contextualValidation = await runner(
+  // «Publicar al web» asks the fixed question and never opens a model turn.
+  const asked = await runner(
     request({
       updateIdentifier: 12,
-      instruction: "La feina està validada",
-      replyMessageIdentifier: 800,
+      instruction: "",
+      messageIdentifier: 800,
+      callbackData: "merge:publish",
     }),
   );
-  assert.equal(contextualValidation.outcome, "merge_context");
+  assert.equal(asked.outcome, "merge_context");
   assert.equal(sentQuestions.length, 1);
-  assert.deepEqual(modelInstructions, ["La feina està validada"]);
+  assert.deepEqual(modelInstructions, [
+    "La feina està validada",
+    "Sí, a producció",
+  ]);
+  assert.deepEqual(merges, []);
 
-  const outOfContextConfirm = await runner(
+  // A text reply to the question still authorizes nothing.
+  const betweenText = await runner(
     request({
       updateIdentifier: 13,
-      instruction: "si, produccio",
-      replyMessageIdentifier: 901,
+      instruction: "Sí, a producció",
+      replyMessageIdentifier: 900,
     }),
   );
-  assert.equal(outOfContextConfirm.outcome, "merge_context");
-  assert.equal(outOfContextConfirm.report, mergeReports.invalidQuestion);
-  assert.deepEqual(modelInstructions, ["La feina està validada"]);
+  assert.equal(betweenText.outcome, "answered");
+  assert.deepEqual(merges, []);
+
+  // «Sí, publicar a producció» merges the pinned pull request and commit.
+  const confirmed = await runner(
+    request({
+      updateIdentifier: 14,
+      instruction: "",
+      messageIdentifier: 900,
+      callbackData: "merge:confirm",
+    }),
+  );
+  assert.equal(confirmed.outcome, "merge_context");
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+  assert.deepEqual(modelInstructions, [
+    "La feina està validada",
+    "Sí, a producció",
+    "Sí, a producció",
+  ]);
+
+  // An unknown button is answered by the service, never by a model turn.
+  const unknown = await runner(
+    request({
+      updateIdentifier: 15,
+      instruction: "",
+      messageIdentifier: 900,
+      callbackData: "merge:publish:200",
+    }),
+  );
+  assert.deepEqual(unknown, { outcome: "merge_context" });
+  assert.equal(modelInstructions.length, 3);
 });
 
 test("never treats prose as a merge", async (context) => {

@@ -7,6 +7,7 @@
 
 import {
   classifyAlbum,
+  classifyCallback,
   classifyInstruction,
   isAlbumMember,
   verifyMembership,
@@ -22,6 +23,7 @@ import { parseSessionKey } from "../sessions/identity.mjs";
 export const defaultBridgeMessages = {
   acknowledgement: (excerpt) =>
     `Instruction received. Working on "${excerpt}". The result will arrive in this topic.`,
+  callbackDenied: "This button is not available to you.",
   queueFull:
     "There is too much work queued right now, so this request did not start. Please try again when the current work finishes.",
   queueBlocked:
@@ -118,6 +120,7 @@ export class AgentBridge {
   #runWhenIdle;
   #onServiceReport;
   #shouldAcknowledge;
+  #callbackRefusal;
   #logger;
   #botIdentifier;
   #pollTimeoutSeconds;
@@ -141,6 +144,7 @@ export class AgentBridge {
     onServiceReport = () => {},
     runWhenIdle = async () => false,
     shouldAcknowledge = () => true,
+    callbackRefusal = () => undefined,
     botIdentifier,
     logger = () => {},
     pollTimeoutSeconds = 25,
@@ -163,6 +167,7 @@ export class AgentBridge {
     this.#onServiceReport = onServiceReport;
     this.#runWhenIdle = runWhenIdle;
     this.#shouldAcknowledge = shouldAcknowledge;
+    this.#callbackRefusal = callbackRefusal;
     this.#botIdentifier = botIdentifier;
     this.#logger = logger;
     this.#pollTimeoutSeconds = pollTimeoutSeconds;
@@ -269,6 +274,56 @@ export class AgentBridge {
     return this.#messages.attachmentTooLarge(
       attachmentMegabytes(classification.bytes),
     );
+  }
+
+  async #handleUpdate(update, { signal } = {}) {
+    if (update.callback_query === undefined) {
+      const classification = classifyInstruction(
+        update,
+        this.#classificationContext(),
+      );
+      await this.#handleClassification(classification, { signal });
+      return;
+    }
+
+    const callbackIdentifier = update.callback_query?.id;
+    if (typeof callbackIdentifier !== "string" || callbackIdentifier === "")
+      return;
+    let text = this.#messages.callbackDenied;
+    try {
+      const callback = classifyCallback(update, this.#classificationContext());
+      if (callback === null) return;
+      const membership = await verifyMembership({
+        telegram: this.#telegram,
+        groupIdentifier: this.#groupIdentifier,
+        authorIdentifier: callback.authorIdentifier,
+        signal: boundedSignal(
+          signal,
+          Math.min(3000, this.#membershipTimeoutMilliseconds),
+        ),
+      });
+      if (signal?.aborted) return;
+      if (!membership.verified) {
+        if (membership.reason === "membership_check_failed")
+          text = this.#messages.membershipUnavailable;
+        return;
+      }
+      text = this.#callbackRefusal(callback);
+      if (text !== undefined) return;
+      const admission = this.#queue.admit({ ...callback, instruction: "" });
+      this.#traceAdmission(admission, callback);
+      if (admission === "rejected_blocked") text = this.#messages.queueBlocked;
+      if (admission === "rejected_full") text = this.#messages.queueFull;
+    } finally {
+      try {
+        await this.#telegram.answerCallbackQuery({ callbackIdentifier, text });
+      } catch (error) {
+        this.#logger(
+          "callback_answer_failed",
+          error instanceof Error ? error.name : "unknown",
+        );
+      }
+    }
   }
 
   async #handleClassification(classification, { signal } = {}) {
@@ -437,11 +492,7 @@ export class AgentBridge {
         this.#deferred.delete(update.update_id);
         continue;
       }
-      const classification = classifyInstruction(
-        update,
-        this.#classificationContext(),
-      );
-      await this.#handleClassification(classification, { signal });
+      await this.#handleUpdate(update, { signal });
       if (signal?.aborted) {
         return;
       }
@@ -619,11 +670,7 @@ export class AgentBridge {
         this.#defer(update);
         continue;
       }
-      const classification = classifyInstruction(
-        update,
-        this.#classificationContext(),
-      );
-      await this.#handleClassification(classification, { signal });
+      await this.#handleUpdate(update, { signal });
       if (signal?.aborted) {
         return consumed;
       }

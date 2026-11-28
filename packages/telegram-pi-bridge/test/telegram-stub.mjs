@@ -21,5 +21,13 @@ export function telegramStub({ batches, members = { 42: "member" } }) {
     async sendMessage({ chatIdentifier, messageThreadIdentifier, text }) {
       this.sent.push({ chatIdentifier, messageThreadIdentifier, text });
     },
+    answers: [],
+    async answerCallbackQuery({ callbackIdentifier, text }) {
+      this.answers.push({ callbackIdentifier, text });
+    },
+    markupEdits: [],
+    async editMessageReplyMarkup(edit) {
+      this.markupEdits.push(edit);
+    },
   };
 }

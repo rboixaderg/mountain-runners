@@ -17,10 +17,9 @@ apartats següents conserven l'historial i el detall dels controls acceptats.
   publicador de la fase 6 construeix el cap i confirma l'adreça. El servei no
   comenta `/preview`.
 - **Merge demanat.** Una persona verificada l'autoritza amb `/merge`,
-  `/merge <PR>` o `/merge <PR> <SHA>`. També pot respondre «La feina està
-  validada» directament a l'avís vigent de la preview. En aquest cas, només
-  «Sí, a producció» en resposta directa de la mateixa persona a la pregunta
-  del servei autoritza la PR i el SHA fixats. El servei torna a comprovar la
+  `/merge <PR>` o `/merge <PR> <SHA>`. També pot prémer «Publicar al web» a
+  l'avís vigent de la preview. Només «Sí, publicar a producció», premut per
+  la mateixa persona a la pregunta del servei, autoritza la PR i el SHA fixats. El servei torna a comprovar la
   pertinença i només fusiona amb squash el SHA de la preview confirmada i
   lliurada, amb la branca al dia i les comprovacions obligatòries en verd,
   sense excepcions d'administrador. Si la branca requereix sincronització,
@@ -411,6 +410,20 @@ No activa cap permís.
 
 Les comprovacions i la revisió es fan abans d'activar la cerca. No canvien el
 merge ni el desplegament.
+
+## Esmena (confirmació amb botons de Telegram)
+
+Els botons substitueixen les respostes literals de l'esmena anterior.
+«Publicar al web» demana confirmació i no autoritza cap fusió. Només el membre
+verificat que ha iniciat la validació pot confirmar o cancel·lar la seva
+pregunta. La pregunta caduca al cap de 24 hores i és d'un sol ús. El servei
+comprova la pertinença en admetre cada clic i de nou en confirmar.
+
+Només s'accepten clics en missatges del propi bot, al grup privat i al mateix
+tema. La PR i el SHA es resolen exclusivament de l'estat del servei lligat al
+missatge i a la sessió, no de les dades del botó. Es mantenen els controls de
+branca, fitxers, comprovacions, feina posterior i fixació del SHA. `/merge`
+no canvia. L'esmena no activa permisos ni autoritza cap fusió real de prova.
 
 ## Comprovacions i punts pendents
 
