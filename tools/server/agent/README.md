@@ -43,14 +43,23 @@ amb Pi, Podman i GitHub.
 
 1. El pont comprova el grup, el tema, l'autor i la pertinença abans d'admetre
    la instrucció. La desa abans d'avançar l'offset de Telegram. Només hi ha una
-   execució global.
+   execució global, però el pont continua llegint i admetent missatges mentre
+   un torn s'executa: cada missatge nou rep l'avís de recepció de seguida i
+   espera a la cua.
 2. El servei no classifica les peticions ordinàries: obre un torn de Pi amb
    escriptura al worktree del tema. El servei comprova amb regles deterministes
    l'autorització del [merge](#merge) i de l'enviament d'una [cerca](#cerca-web).
 3. Si hi ha canvis o commits pendents, el servei en fa un commit, sincronitza la
-   branca amb `main` i executa `pnpm check` al sandbox (`pnpm check:local` si
-   s'aplica l'[ADR 0012](../../../docs/decisions/0012-local-fast-checks.md)).
-   Una fallada conserva la feina per al torn següent.
+   branca amb `main` i executa al sandbox l'ordre que tria
+   `checkCommandForPaths` (`policy/development.mjs`). Executa
+   `pnpm check:local` quan tots els fitxers canviats són sota
+   `apps/web/{src,messages,public}` o són Markdown sota `docs/`, excepte
+   `docs/operations/previews.md`, que llegeix una prova de servidor. Qualsevol
+   altre fitxer exigeix `pnpm check`. Una fallada conserva la feina per al torn
+   següent. El prompt demana a Pi que no executi aquests gates. En un canvi
+   només de contingut YAML o Markdown, Pi formata els fitxers tocats amb
+   `prettier --write`, executa com a màxim el test unitari focalitzat i fa
+   `pnpm build` només si afegeix o canvia una imatge editorial.
 4. El publicador escaneja credencials, fa push i obre o reutilitza la PR. El tema
    queda vinculat a la branca i la PR (`topic_jobs`).
 5. El servei desa el registre de la publicació (`publications`) abans de
@@ -109,7 +118,15 @@ l'arrencada i la reconciliació les importen una vegada
   contenidor Podman sense root, `--network=none`, `--read-only`,
   `--cap-drop=ALL`, `--security-opt=no-new-privileges`, amb límits de CPU, memòria
   i processos. Les ordres del model munten el worktree a `/work`; les
-  comprovacions també reben un inventari de camins de només lectura. Cap
+  comprovacions també reben un inventari de camins de només lectura. Abans del
+  model i de les comprovacions, el sandbox executa `pnpm install --offline` des
+  del magatzem de la imatge només si el digest de la versió de pnpm, de
+  `pnpm-lock.yaml`, de `pnpm-workspace.yaml` i de tots els `package.json` no
+  coincideix amb la marca `node_modules/.mountain-agent-install-digest`. La
+  marca és dins de `node_modules/`, que Git ignora, i el servei l'escriu només
+  després d'una instal·lació correcta. La marca evita instal·lacions repetides,
+  però no és una frontera de confiança: el model pot escriure `node_modules` al
+  mateix worktree, com abans. Cap
   contenidor rep credencials ni metadades Git (`sandbox/arguments.mjs`). Amb
   `--pull=never`, la imatge fixada ha de ser al magatzem local.
 - **Eines del model.** L'adaptador habilita `sandbox_bash` i `view_attachment`,
