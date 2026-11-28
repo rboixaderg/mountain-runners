@@ -1289,6 +1289,26 @@ test("the preview workflow pins actions, separates the trust boundaries and has 
   // GitHub ignores overrides of GITHUB_SHA; the manifest uses the checkout.
   assert.doesNotMatch(buildJob, /GITHUB_SHA:/);
   assert.match(buildJob, /node tools\/preview\/build-artifact\.mjs/);
+  // Validate in the Quality workflow owns `pnpm validate` and the browsers; the
+  // preview build runs the fast checks before it builds the artifact.
+  assert.deepEqual(
+    previewJobs.build.steps
+      .filter((step) => typeof step.run === "string")
+      .map((step) => step.run),
+    [
+      "pnpm install --frozen-lockfile",
+      'echo "BUILD_TODAY=$(TZ=Europe/Madrid date +%F)" >> "$GITHUB_ENV"',
+      "pnpm check:local",
+      "node tools/preview/build-artifact.mjs",
+    ],
+  );
+  assert.equal(
+    previewJobs.build.steps.find(
+      (step) => step.run === "node tools/preview/build-artifact.mjs",
+    ).env.PUBLIC_PREVIEW,
+    "true",
+  );
+  assert.doesNotMatch(buildJob, /playwright|pnpm validate/u);
   assert.match(buildJob, /uses: actions\/upload-artifact@[a-f0-9]{40}(?=\s|$)/);
 
   // The trusted publish job: code from main behind the previews environment

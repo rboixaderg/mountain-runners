@@ -123,8 +123,13 @@ fronteres explícites:
    un `pull_request_target` apunta a la branca per defecte
    i no es pot sobreescriure),
    número de PR, origen, `BUILD_TODAY`, workflow i fitxers amb mida i
-   SHA-256; fa checkout del head SHA, executa `pnpm validate` complet i puja
-   l'artefacte intermedi (`mountain-runners-preview`, retenció de 7 dies).
+   SHA-256. El job fa checkout del head SHA, executa `pnpm check:local`,
+   construeix l'artefacte amb `PUBLIC_PREVIEW="true"` i puja l'artefacte
+   intermedi (`mountain-runners-preview`, retenció de 7 dies). No descarrega
+   navegadors ni executa `pnpm validate` ni proves E2E: el job `Validate` de
+   `quality.yml` les executa i és l'autoritat obligatòria abans del merge
+   ([ADR 0012](../decisions/0012-local-fast-checks.md)). Una preview es pot
+   publicar abans que `Validate` acabi o encara que falli.
    El job no rep cap secret, no usa cap cache compartida amb jobs de
    confiança i no té cap permís d'escriptura. Té un grup de concurrència per PR
    (`preview-build-<n>`, amb `cancel-in-progress`) per a totes les peticions:
@@ -298,7 +303,7 @@ Obrir una PR no inicia el workflow `Preview`. Un comentari `/preview` tampoc.
    Un push a una PR sense `preview` no executa cap build. Si el reintent manual
    no compleix els requisits, falla abans del build i no publica res.
 3. El job `build` (no fiable, sense secrets ni caches) fa checkout del commit
-   vigent de la PR, executa `pnpm validate` complet i compila l'artefacte amb
+   vigent de la PR, executa `pnpm check:local` i compila l'artefacte amb
    l'origen `pr-<n>.preview.mountainrunners.cat`; el job `publish` valida manifest,
    mida, fitxers, digests i paths amb els validadors de producció i
    revalida que la PR continua oberta i al mateix commit, amb `preview` i sense

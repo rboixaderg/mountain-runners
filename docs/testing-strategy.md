@@ -163,7 +163,10 @@ dues executi la suite E2E.
 
 El [workflow de qualitat](../.github/workflows/quality.yml) executa les dues
 ordres de `pnpm validate` i una comprovació addicional: build amb
-`PUBLIC_PREVIEW=true` i execució de `preview.spec.ts` i `posts.spec.ts`.
+`PUBLIC_PREVIEW=true` i execució de `preview.spec.ts` i `posts.spec.ts`. El
+job `Validate` d'aquest workflow és el gate obligatori abans del merge. El build
+no fiable de [previews](operations/previews.md) executa només
+`pnpm check:local` abans de construir l'artefacte.
 Si afegeixes o modifiques un recorregut E2E, executa'l localment; el hook ràpid
 no el substitueix.
 
