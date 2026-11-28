@@ -1367,11 +1367,13 @@ test("prunes a finished topic worktree when idle and skips it while an instructi
   topicJobs.close();
 
   const pullRequestState = { state: "open", merged: false, headRef: branch };
+  let admitDuringPullRequestRead = () => {};
   const service = await startService({
     environment,
     telegram: telegramStub(),
     github: {
       async getPullRequest() {
+        admitDuringPullRequestRead();
         return { ...pullRequestState };
       },
     },
@@ -1411,6 +1413,23 @@ test("prunes a finished topic worktree when idle and skips it while an instructi
   // Once idle, retention removes the clean published merged-topic worktree.
   service.queue.next();
   service.queue.complete(902, "done");
+
+  admitDuringPullRequestRead = () => {
+    service.queue.admit({
+      updateIdentifier: 904,
+      messageIdentifier: 905,
+      sessionKey,
+      authorIdentifier: 555,
+      instruction: "admitted during the pull request lookup",
+    });
+  };
+  await service.applyRetention();
+  const admitted = service.queue.next();
+  assert.equal(admitted?.updateIdentifier, 904);
+  assert.equal(existsSync(worktree.path), true);
+  service.queue.complete(904, "done");
+
+  admitDuringPullRequestRead = () => {};
   await service.applyRetention();
   assert.equal(existsSync(worktree.path), false);
 });

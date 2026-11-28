@@ -282,6 +282,7 @@ export async function startService({
                 defaultRequestTimeoutMilliseconds,
               ),
             }),
+          isServiceIdle,
           signal: retentionSignal,
           logger,
         });
@@ -306,6 +307,9 @@ export async function startService({
           error instanceof Error ? error.message : "unknown",
         );
       }
+    }
+    if (!isServiceIdle()) {
+      return;
     }
     try {
       const attachments = pruneStoredAttachments({
