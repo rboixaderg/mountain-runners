@@ -52,6 +52,20 @@ test("keeps an accepted instruction across a restart and deduplicates its update
   queue.close();
 });
 
+test("reports pending instructions until every admitted one has started", (context) => {
+  const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
+  assert.equal(queue.hasPendingInstructions(), false);
+  queue.admit(request(1));
+  queue.admit(request(2));
+  assert.equal(queue.hasPendingInstructions(), true);
+  queue.next();
+  assert.equal(queue.hasPendingInstructions(), true);
+  queue.complete(1, "answered");
+  queue.next();
+  assert.equal(queue.hasPendingInstructions(), false);
+  queue.close();
+});
+
 test("stays blocked while an instruction has an unknown external result", (context) => {
   const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
   queue.admit(request(1));

@@ -2,7 +2,9 @@
 
 ## Estat
 
-Acceptada per la persona mantenidora el 12 d'octubre de 2026.
+Acceptada per la persona mantenidora el 12 d'octubre de 2026. Esmenada el 28 de
+novembre de 2026: el build no fiable de previews executa `pnpm check:local`
+(vegeu l'apartat Esmena).
 
 ## Context
 
@@ -43,3 +45,43 @@ reproduir la CI quan calgui.
   requereixi.
 - `pnpm check:local` no substitueix cap comprovació obligatòria de CI ni les
   proves E2E que el canvi afecti.
+
+## Esmena (28 de novembre de 2026): comprovacions del build de previews
+
+### Context
+
+Cada push a una PR amb l'etiqueta `preview` trigava uns 11 minuts. El job no
+fiable `build` de `.github/workflows/preview.yml` descarregava els tres
+navegadors de Playwright, executava `pnpm validate` complet (8 min 17 s) i les
+proves E2E de preview (1 min 2 s). El job `Validate` de
+`.github/workflows/quality.yml` ja executa aquestes mateixes comprovacions per a
+la mateixa PR. El build de l'artefacte, `node tools/preview/build-artifact.mjs`,
+trigava 9 segons.
+
+### Decisió
+
+Aquesta esmena substitueix la frase «El build no fiable de previews també manté
+`pnpm validate`» de l'apartat Decisió.
+
+- El job `Validate` de `quality.yml` continua sent l'autoritat obligatòria de
+  `pnpm validate` i de les proves E2E de preview abans del merge a `main`.
+- El job no fiable `build` de `preview.yml` executa `pnpm check:local`
+  (formatació, lint, typecheck, Vitest, analítica i documentació).
+- Després, el mateix job construeix i verifica l'artefacte amb
+  `PUBLIC_PREVIEW="true" node tools/preview/build-artifact.mjs`. Aquest script
+  fa el build d'Astro, comprova els enllaços interns i escriu el manifest amb
+  el SHA-256 de cada fitxer.
+- El job `build` no descarrega navegadors de Playwright ni executa
+  `pnpm validate` ni proves E2E.
+- Les fronteres de seguretat de `preview.yml` no canvien: `pull_request_target`,
+  la condició d'`authorize`, cap secret, cap entorn, cap permís ni cap cache al
+  job `build`, i la concurrència de `build` i `publish`.
+
+### Conseqüències
+
+- Una preview es publica en un o dos minuts en lloc d'uns 11.
+- Una preview es pot publicar abans que `Validate` acabi, o encara que falli.
+  La preview és un entorn de revisió, no de producció: el merge continua
+  exigint `Validate` en verd.
+- Un error que només detecten les proves de servidor o l'E2E apareix a
+  `Validate`, no al job `build` de la preview.

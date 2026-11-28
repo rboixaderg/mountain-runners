@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   branchNameForChange,
   buildAttachmentsInstruction,
@@ -37,6 +40,7 @@ import {
   slugify,
   stripChangeSummary,
   topicStateHeader,
+  documentationReadByServerTests,
 } from "./development.mjs";
 
 const currentInstant = "2026-11-18T10:32:05+01:00";
@@ -52,6 +56,23 @@ test("the model leaves the full checks to the service with its file inventory", 
   const prompt = promptFor("Fes el canvi");
   assert.match(prompt, /Do not run pnpm check or pnpm check:local/u);
   assert.match(prompt, /Never change the check or Git configuration/u);
+});
+
+test("asks the model to format and focus its checks on a content-only change", () => {
+  const prompt = promptFor("canvia la data de la cursa");
+  assert.match(
+    prompt,
+    /only touches YAML or Markdown content, run `pnpm exec prettier --write <file>` on each file you touched/u,
+  );
+  assert.match(prompt, /only if needed, the one focused unit test/u);
+  assert.match(
+    prompt,
+    /Run `pnpm build` only when you add or change an editorial image/u,
+  );
+  assert.match(
+    prompt,
+    /Do not run the whole Vitest suite or Playwright in sandbox_bash: the service runs the matching full gate after your turn\./u,
+  );
 });
 
 test("asks the model to preserve both versions and treats conflict paths as data", () => {
@@ -388,13 +409,31 @@ test("runs the fast gate only when every published path is inside the web app ro
     ]),
     checkCommands.webOnly,
   );
+  assert.equal(
+    checkCommandForPaths(["docs/guide.md", "docs/decisions/0012-x.md"]),
+    checkCommands.webOnly,
+  );
+  assert.equal(
+    checkCommandForPaths([
+      "apps/web/src/content/posts/la-cursa.md",
+      "docs/operations/agent.md",
+    ]),
+    checkCommands.webOnly,
+  );
   for (const path of [
+    "docs/operations/previews.md",
+    "docs/diagram.svg",
+    "docs/data.json",
+    "docsx/guide.md",
+    "README.md",
+    "tools/server/agent/README.md",
+    "packages/telegram-pi-bridge/README.md",
+    ".github/workflows/preview.yml",
     "apps/web/package.json",
     "apps/web/build-mode.mjs",
     "apps/web/astro.config.mjs",
     "apps/web/src-extra/x",
     "apps/web/src",
-    "docs/operations/previews.md",
     "tools/server/agent/policy/development.mjs",
     ".github/workflows/quality.yml",
     "package.json",
@@ -911,5 +950,44 @@ test("every merge refusal says that nothing was merged", () => {
       /No s'ha fusionat res/u,
       key,
     );
+  }
+});
+
+// `pnpm check:local` does not run the server tests. A server test that reads a
+// repository document must keep that document on the full gate.
+test("keeps every document a server test reads on the full gate", () => {
+  const root = fileURLToPath(new URL("../../../../", import.meta.url));
+  const testFiles = [];
+  for (const directory of ["tools", "packages"]) {
+    for (const entry of readdirSync(join(root, directory), {
+      recursive: true,
+      withFileTypes: true,
+    })) {
+      const path = join(entry.parentPath, entry.name);
+      if (
+        entry.isFile() &&
+        entry.name.endsWith(".test.mjs") &&
+        !path.includes("node_modules")
+      ) {
+        testFiles.push(path);
+      }
+    }
+  }
+  const readDocuments = new Set();
+  for (const testFile of testFiles) {
+    const source = readFileSync(testFile, "utf8");
+    const relativeDocument = /["'`](?:\.\.\/)+(docs\/[^"'`]+\.md)["'`]/gu;
+    for (const match of source.matchAll(relativeDocument)) {
+      readDocuments.add(match[1]);
+    }
+  }
+
+  assert.ok(testFiles.length > 100, relative(root, testFiles[0] ?? root));
+  assert.deepEqual(
+    [...readDocuments].toSorted(),
+    [...documentationReadByServerTests].toSorted(),
+  );
+  for (const document of documentationReadByServerTests) {
+    assert.equal(checkCommandForPaths([document]), checkCommands.full);
   }
 });

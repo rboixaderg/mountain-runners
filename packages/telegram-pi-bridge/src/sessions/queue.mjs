@@ -300,6 +300,18 @@ export class AdmissionQueue {
   }
 
   /**
+   * True while any admitted instruction waits to run. Idle work that may change
+   * a worktree must not start in this state.
+   */
+  hasPendingInstructions() {
+    return (
+      this.#database
+        .prepare("SELECT 1 FROM instructions WHERE status = 'pending' LIMIT 1")
+        .get() !== undefined
+    );
+  }
+
+  /**
    * Whether the session has another instruction pending or running besides the
    * given one: work that the person has not seen the result of.
    */

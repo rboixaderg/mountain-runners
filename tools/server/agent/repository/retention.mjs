@@ -116,6 +116,7 @@ export async function pruneFinishedTopicWorktrees({
   bindings,
   worktreeNameForSession,
   readPullRequest,
+  isServiceIdle = () => true,
   dryRun = false,
   signal,
   logger = () => {},
@@ -141,6 +142,9 @@ export async function pruneFinishedTopicWorktrees({
   const cleaned = [];
 
   for (const binding of bindings) {
+    if (!isServiceIdle()) {
+      break;
+    }
     const candidatePath = join(
       root,
       worktreeNameForSession(binding.sessionKey),
@@ -160,6 +164,9 @@ export async function pruneFinishedTopicWorktrees({
       kept.push({ path: candidatePath, reason: "pull_request_unreadable" });
       continue;
     }
+    if (!isServiceIdle()) {
+      break;
+    }
     if (pullRequest?.state !== "closed") {
       continue;
     }
@@ -176,6 +183,10 @@ export async function pruneFinishedTopicWorktrees({
       continue;
     }
 
+    // Reception can admit work while either remote or Git inspection awaits.
+    if (!isServiceIdle()) {
+      break;
+    }
     if (
       state.branch !== binding.branch ||
       (pullRequest.headRef !== undefined &&
@@ -210,6 +221,9 @@ export async function pruneFinishedTopicWorktrees({
       } catch {
         signal?.throwIfAborted();
         logger("worktree_removal_failed", candidatePath);
+        if (!isServiceIdle()) {
+          break;
+        }
         cleanDependencies(candidatePath, cleaned, { dryRun, logger });
         kept.push({ path: candidatePath, reason: "removal_failed" });
         continue;
