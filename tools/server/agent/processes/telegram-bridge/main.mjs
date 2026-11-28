@@ -249,7 +249,10 @@ export async function startService({
   // checks of finished topics on GitHub run exclusively inside
   // `AgentBridge.runWhenIdle` so they can never overlap with a sandboxed turn or
   // shutdown.
-  const isServiceIdle = () => !queue.isBlocked();
+  // Reception continues during a turn, so an instruction can wait in the queue
+  // when the idle hook runs: retention must not touch its worktree first.
+  const isServiceIdle = () =>
+    !queue.isBlocked() && !queue.hasPendingInstructions();
 
   let retentionDue = true;
   function requestRetention() {

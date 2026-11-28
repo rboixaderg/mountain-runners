@@ -751,13 +751,39 @@ export class AgentBridge {
     }
   }
 
-  /** Long-polling service loop. It returns only when the signal is aborted. */
-  async run({ signal } = {}) {
-    while (!signal?.aborted) {
+  // The reception loop tells the execution loop that a poll ended. A signal
+  // that arrives while the execution loop is busy is kept, so it is never lost.
+  #pollEnded = false;
+  #wakeExecution = () => {};
+
+  #notifyPollEnded() {
+    this.#pollEnded = true;
+    this.#wakeExecution();
+  }
+
+  async #waitForPoll(signal) {
+    if (!this.#pollEnded && !signal.aborted) {
+      await new Promise((resolve) => {
+        const finish = () => {
+          signal.removeEventListener("abort", finish);
+          this.#wakeExecution = () => {};
+          resolve();
+        };
+        this.#wakeExecution = finish;
+        signal.addEventListener("abort", finish, { once: true });
+      });
+    }
+    this.#pollEnded = false;
+  }
+
+  // Reception: read, verify, admit and acknowledge. It never waits for an
+  // instruction to finish, so a new message is acknowledged during a long turn.
+  async #receive(signal) {
+    while (!signal.aborted) {
       try {
         await this.pollOnce({ signal });
       } catch (error) {
-        if (signal?.aborted) {
+        if (signal.aborted) {
           return;
         }
         this.#logger(
@@ -766,12 +792,47 @@ export class AgentBridge {
         );
         await this.#sleep(this.#backoffMilliseconds, signal);
       }
-      while (!signal?.aborted) {
+      this.#notifyPollEnded();
+    }
+  }
+
+  // Execution: the only caller of `executeNext` and of the idle work, so one
+  // instruction or one unit of idle work runs at a time, in queue order.
+  async #execute(signal) {
+    while (!signal.aborted) {
+      await this.#waitForPoll(signal);
+      while (!signal.aborted) {
         await this.#drain({ signal });
         if (!(await this.#runIdleWork({ signal }))) {
           break;
         }
       }
+    }
+  }
+
+  /**
+   * Service loop. Reception and execution run concurrently: polling continues
+   * while an instruction runs, and execution stays single and FIFO. It returns
+   * when the signal is aborted. If one loop fails, the other one stops too and
+   * the error is raised.
+   */
+  async run({ signal } = {}) {
+    const failure = new AbortController();
+    const loopSignal = signal
+      ? AbortSignal.any([signal, failure.signal])
+      : failure.signal;
+    const stopOnFailure = (loop) =>
+      loop.catch((error) => {
+        failure.abort();
+        throw error;
+      });
+    const results = await Promise.allSettled([
+      stopOnFailure(this.#receive(loopSignal)),
+      stopOnFailure(this.#execute(loopSignal)),
+    ]);
+    const rejected = results.find((result) => result.status === "rejected");
+    if (rejected) {
+      throw rejected.reason;
     }
   }
 }

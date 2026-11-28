@@ -143,12 +143,20 @@ posteriors a un àlbum de la mateixa sessió l'esperen per conservar l'ordre.
 Un tema comparteix sessió entre els membres. El bot respon amb el resultat,
 limitat a 4.000 caràcters sense partir cap parell de substitució; no publica
 passos intermedis ni fa streaming. Les instruccions es dedupliquen per update i
-s'executen en ordre. El polling i
-l'execució són seqüencials; no hi ha un canal de cancel·lació per missatges
-mentre el callback treballa. El `signal` del procés sí que arriba al callback.
+s'executen en ordre. `run()` executa dos bucles concurrents. El bucle de
+recepció llegeix Telegram, verifica la pertinença, admet la instrucció a la cua
+i envia l'avís de recepció, també mentre una instrucció s'executa. El bucle
+d'execució és l'únic que crida `executeNext()` i `runWhenIdle`: executa una sola
+instrucció a la vegada, en ordre FIFO, i la feina en repòs només quan la cua és
+buida. Després de cada consulta a Telegram, el bucle de recepció desperta el
+bucle d'execució. Un `signal` avortat atura els dos bucles. No hi ha un canal de
+cancel·lació per missatges mentre el callback treballa. El `signal` del procés
+sí que arriba al callback.
 `isBlocked()` indica si hi ha una instrucció en execució o amb un resultat extern
 desconegut. Un consumidor que faci feina externa pròpia ha de consultar-lo abans
-de començar-ne.
+de començar-ne. `hasPendingInstructions()` indica si hi ha instruccions admeses
+que encara esperen torn: com que el polling continua durant una execució, la
+feina en repòs que modifica worktrees també l'ha de consultar.
 
 Una cua bloquejada per incertesa refusa les instruccions noves amb un avís.
 `admit()` retorna `rejected_blocked` i les desa com a refusades. Les instruccions
