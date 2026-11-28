@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import { knownLocales } from "../src/lib/content/primitives";
 import type { PostVariant } from "../src/lib/content/posts";
 import {
   getDomainPath,
@@ -13,10 +14,11 @@ import {
 } from "../src/test/support/published-site";
 
 // Automated accessibility audits over a representative sample: one route per
-// template and per published state variant, plus the error document. The
+// template and per published state variant, plus the error document, one
+// translated homepage per extra locale and the second editorial hub. The
 // routes are derived from the catalog, so a renamed hub or a new fixed page
-// that keeps the same template never needs this file edited; a new template or
-// a new data state does.
+// that keeps the same template never needs this file edited; a new template, a
+// new locale, a new post type or a new data state does.
 //
 // The functional and overflow matrix (shell.spec.ts and route-matrix.spec.ts)
 // keeps sweeping every published route in every locale and in the other
@@ -65,12 +67,23 @@ function representativeRoutes(): string[] {
     (variant) => variant.locale === locale && variant.entry.published,
   );
 
+  // The default locale covers every template and state variant; the other
+  // locales contribute their homepage, because the translated shell is the
+  // only place where that locale's copy meets the shared layout.
+  const translatedHomepages = knownLocales
+    .filter((candidate) => candidate !== locale)
+    .map((candidate) => `/${candidate}/`);
+
   return [
     "/404.html",
     `/${locale}/`,
+    ...translatedHomepages,
     getDomainPath("event", locale),
     getDomainPath("school", locale),
     getDomainPath("news", locale),
+    // The post hub renders one listing per editorial type, so the blog hub is a
+    // distinct route rather than a second copy of the news hub.
+    getDomainPath("blog", locale),
     ...eventByState,
     ...schoolByState.values(),
     ...(postDetail === undefined ? [] : [getVariantPath(postDetail)]),

@@ -125,7 +125,7 @@ cada fitxer de `apps/web/e2e/` conserva exactament aquestes:
 | `shell.spec.ts`, recorreguts funcionals i responsius                                                                                                       | Chromium, Firefox i WebKit a 1280x720 i 320x720       | Navegació, menú mòbil, popover i mesos del calendari, teclat, enllaços i destinacions revisats, estats de detall i accions disponibles, i l'absència de controls falsos (`aria-disabled`/`disabled`, `href` buit) a cada plantilla |
 | `shell.spec.ts`, contractes d'HTML estàtic (`emits canonical and social metadata`, `serves sitemap and robots`, `has no broken or falsely disabled links`) | Només `chromium-desktop`                              | Canonical, hreflang, Open Graph, sitemap, robots i enllaços interns vius sobre el document construït; el navegador i el viewport no canvien l'HTML                                                                                 |
 | `route-matrix.spec.ts`                                                                                                                                     | Chromium desktop i mòbil, totes les rutes del sitemap | Paritat entre el sitemap i el catàleg, `lang`, `main`, un `h1` no buit, canonical, selector d'idioma, skip link i overflow horitzontal del contingut traduït                                                                       |
-| `accessibility.spec.ts` (`@a11y`)                                                                                                                          | Chromium desktop i mòbil                              | axe sobre una ruta per plantilla i variant d'estat més `/404.html`, inclòs el diàleg d'imatge ampliada obert                                                                                                                       |
+| `accessibility.spec.ts` (`@a11y`)                                                                                                                          | Chromium desktop i mòbil                              | axe sobre una ruta per plantilla i variant d'estat més `/404.html`, la portada de cada altre idioma i el blog, inclòs el diàleg d'imatge ampliada obert                                                                            |
 | `structured-data.spec.ts`                                                                                                                                  | Només `chromium-desktop`                              | JSON-LD de cada plantilla sobre el document construït                                                                                                                                                                              |
 | `preview.spec.ts` i `posts.spec.ts` en mode preview                                                                                                        | Les sis combinacions a la CI                          | Avisos de preview, `noindex`, absència d'analítica i pàgines només de preview                                                                                                                                                      |
 | `posts.spec.ts` en mode públic                                                                                                                             | Les sis combinacions                                  | Navegació per notícies i blog, accions d'analítica, carrusel de portada, visor d'imatge i navegació sense JavaScript                                                                                                               |
@@ -138,11 +138,13 @@ funcionals de cada plantilla, en tots els navegadors i viewports. axe s'executa
 sobre un conjunt representatiu derivat del catàleg, no sobre cada entrada
 publicada: repetir la mateixa plantilla amb desenes d'entrades torna a analitzar
 el mateix marcatge i no cobreix cap estat nou. Una plantilla nova o una variant
-d'estat nova s'afegeix a `accessibility.spec.ts`; el contingut traduït continua
-cobert per la matriu de rutes, que en comprova estructura, idioma i overflow a
-totes les rutes. Cap d'aquestes comprovacions substitueix l'auditoria manual que
-el [quality gate](../.agents/skills/quality-gate/SKILL.md) manté com a necessitat
-separada.
+d'estat nova s'afegeix a `accessibility.spec.ts`; una llengua nova hi afegeix la
+seva portada, perquè és on la traducció es troba amb la disposició compartida, i
+cada tipus de publicació hi aporta el seu centre. La resta del contingut traduït
+continua cobert per la matriu de rutes, que en comprova estructura, idioma i
+overflow a totes les rutes. Cap d'aquestes comprovacions substitueix l'auditoria
+manual que el [quality gate](../.agents/skills/quality-gate/SKILL.md) manté com a
+necessitat separada.
 
 Els fitxers de prova de Playwright no comparteixen estat mutable: cada test rep
 el seu propi context i llegeix el catàleg publicat sense modificar-lo, així que
