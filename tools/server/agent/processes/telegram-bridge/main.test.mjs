@@ -13,9 +13,12 @@ import { promisify } from "node:util";
 import { test } from "node:test";
 import { AdmissionQueue } from "telegram-pi-bridge/sessions";
 import {
+  mergeCallbackActions,
+  bridgeMessages,
+  mergeCallbackAnswers,
+  mergeKeyboards,
   mergeReports,
   reconcileResolutions,
-  workingNotice,
 } from "../../policy/development.mjs";
 import { resolveUncertainCase } from "../../commands/reconcile/uncertain-cases.mjs";
 import { mergeRequestState } from "../../repository/test-support/merge-request-state.mjs";
@@ -859,15 +862,24 @@ async function runMergeCommand(
     followups = [],
     prepare = () => {},
     deliveredPreview = true,
+    ciNoticePending = false,
+    maxPendingInstructions,
     // Writes the publication before the start instead of recording it.
     seed,
+    github = mergeGithub(),
   },
 ) {
   const { environment, statePath } = environmentFor(context);
+  if (maxPendingInstructions !== undefined) {
+    environment.MOUNTAIN_AGENT_MAX_PENDING_INSTRUCTIONS = String(
+      maxPendingInstructions,
+    );
+  }
   seed?.(statePath);
   const replies = [];
+  const answers = [];
+  const markupEdits = [];
   const membershipChecks = [];
-  const github = mergeGithub();
   const commit = "a".repeat(40);
   const service = await startService({
     environment,
@@ -896,6 +908,12 @@ async function runMergeCommand(
         replies.push(message.text);
         return { message_id: 70 + replies.length };
       },
+      async answerCallbackQuery({ callbackIdentifier, text }) {
+        answers.push({ callbackIdentifier, text });
+      },
+      async editMessageReplyMarkup(edit) {
+        markupEdits.push(edit);
+      },
     },
     github,
   });
@@ -907,7 +925,7 @@ async function runMergeCommand(
       pullRequestNumber: 200,
       commitSha: commit,
     });
-    service.publications.finishCiNotice(10, "success");
+    if (!ciNoticePending) service.publications.finishCiNotice(10, "success");
     if (deliveredPreview) {
       service.publications.finishPreview(
         10,
@@ -922,14 +940,21 @@ async function runMergeCommand(
   await service.bridge.pollOnce();
   prepare(service);
   await service.bridge.executeNext();
-  for (const update of followups) {
-    updates.push(update);
+  for (const followup of followups) {
+    // A follow-up is one update or one batch read together, so a test can keep
+    // two clicks pending at the same time.
+    const batch = Array.isArray(followup) ? followup : [followup];
+    updates.push(...batch);
     await service.bridge.pollOnce();
-    await service.bridge.executeNext();
+    for (let index = 0; index < batch.length; index += 1) {
+      await service.bridge.executeNext();
+    }
   }
 
   const outcome = {
     replies,
+    answers,
+    markupEdits,
     membershipChecks,
     merges: github.merges,
     service,
@@ -940,17 +965,18 @@ async function runMergeCommand(
   return outcome;
 }
 
-function mergeReply(updateIdentifier, messageIdentifier, text, author = 555) {
+/** An ordinary instruction of the topic: a reply to a message of the bot. */
+function topicMessage(updateIdentifier, text) {
   const { message } = mergeCommandUpdate(updateIdentifier);
   return {
     update_id: updateIdentifier,
     message: {
       ...message,
-      from: { id: author, is_bot: false },
+      from: { id: 555, is_bot: false },
       text,
       entities: [],
       reply_to_message: {
-        message_id: messageIdentifier,
+        message_id: 60,
         chat: message.chat,
         message_thread_id: message.message_thread_id,
         from: { id: 999, is_bot: true },
@@ -959,30 +985,72 @@ function mergeReply(updateIdentifier, messageIdentifier, text, author = 555) {
   };
 }
 
-test("the current preview receives only the fixed question and only its author's reply merges", async (context) => {
-  const { replies, merges, membershipChecks } = await runMergeCommand(context, {
-    updates: [mergeReply(100, 51, "La feina està validada")],
-    followups: [
-      mergeReply(101, 71, "Sí, a producció", 556),
-      mergeReply(103, 71, "si, produccio"),
-      mergeReply(104, 71, "Sí, a producció"),
-    ],
-  });
-  assert.equal(replies.length, 3);
-  assert.equal(replies[2], mergeReports.alreadyHandled);
-  assert.equal(replies[0], mergeReports.question);
+/** A click on one of the service's own messages in the configured topic. */
+function mergeClick(
+  updateIdentifier,
+  messageIdentifier,
+  author = 555,
+  data = mergeCallbackActions.publish,
+) {
+  const { message } = mergeCommandUpdate(updateIdentifier);
+  return {
+    update_id: updateIdentifier,
+    callback_query: {
+      id: `click-${updateIdentifier}`,
+      from: { id: author, is_bot: false },
+      message: {
+        ...message,
+        message_id: messageIdentifier,
+        from: { id: 999, is_bot: true },
+        text: undefined,
+        entities: undefined,
+      },
+      data,
+    },
+  };
+}
+
+test("the current preview receives only the fixed question and only its author's click merges", async (context) => {
+  const { replies, merges, membershipChecks, answers, markupEdits } =
+    await runMergeCommand(context, {
+      updates: [mergeClick(100, 51)],
+      followups: [
+        mergeClick(101, 71, 556, mergeCallbackActions.confirm),
+        mergeClick(103, 71, 555, mergeCallbackActions.confirm),
+        mergeClick(104, 71, 555, mergeCallbackActions.confirm),
+      ],
+    });
+  // The question and the merge result. A click that authorizes nothing is
+  // answered privately, so the topic receives no noise.
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+  ]);
   assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
-  assert.equal(replies[1], mergeReports.merged(mergedTarget));
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [
+      undefined,
+      mergeCallbackAnswers.otherMember,
+      undefined,
+      mergeCallbackAnswers.usedQuestion,
+    ],
+  );
+  // The question ends with its answer: its buttons are removed once.
+  assert.deepEqual(
+    markupEdits.map((edit) => [edit.messageIdentifier, edit.replyMarkup]),
+    [[71, mergeKeyboards.removed]],
+  );
   assert.equal(membershipChecks.length, 6);
 });
 
 test("revoking membership between the question and the confirmation refuses the merge", async (context) => {
   const { replies, merges } = await runMergeCommand(context, {
-    // 1: validation admission, 2: validation execution,
+    // 1: publish admission, 2: publish execution,
     // 3: confirmation admission, 4: confirmation execution (revoked)
     membershipStatuses: ["member", "member", "member", "left"],
-    updates: [mergeReply(100, 51, "La feina està validada")],
-    followups: [mergeReply(101, 71, "Sí, a producció")],
+    updates: [mergeClick(100, 51)],
+    followups: [mergeClick(101, 71, 555, mergeCallbackActions.confirm)],
   });
   assert.equal(replies.length, 2);
   assert.equal(replies[0], mergeReports.question);
@@ -990,11 +1058,135 @@ test("revoking membership between the question and the confirmation refuses the 
   assert.deepEqual(merges, []);
 });
 
-test("an out-of-context validation still receives the working acknowledgement", async (context) => {
+test("a repeated confirm click never blocks the merge it authorizes", async (context) => {
   const { replies, merges } = await runMergeCommand(context, {
-    updates: [mergeReply(100, 99, "La feina està validada")],
+    updates: [mergeClick(100, 51)],
+    followups: [
+      [
+        mergeClick(101, 71, 555, mergeCallbackActions.confirm),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+    ],
   });
-  assert.equal(replies[0], workingNotice);
+
+  // The second click waits in the queue while the first merges: a click is not
+  // work of the topic, so it never blocks the authorization it belongs to.
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+    mergeReports.alreadyHandled,
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+});
+
+test("a confirmation rejected by a full queue can be retried", async (context) => {
+  const { answers, replies, merges } = await runMergeCommand(context, {
+    maxPendingInstructions: 1,
+    updates: [mergeClick(100, 51)],
+    followups: [
+      [
+        mergeClick(101, 51, 556),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+      mergeClick(103, 71, 555, mergeCallbackActions.confirm),
+    ],
+  });
+
+  assert.deepEqual(
+    answers.map(({ text }) => text),
+    [undefined, undefined, bridgeMessages.queueFull, undefined],
+  );
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+});
+
+test("cancel ends the question without merging and the next click merges nothing", async (context) => {
+  const { replies, merges, markupEdits, answers } = await runMergeCommand(
+    context,
+    {
+      updates: [mergeClick(100, 51)],
+      followups: [
+        mergeClick(101, 71, 555, mergeCallbackActions.cancel),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+    },
+  );
+
+  assert.deepEqual(replies, [mergeReports.question, mergeReports.cancelled]);
+  assert.deepEqual(merges, []);
+  assert.deepEqual(
+    markupEdits.map((edit) => [edit.messageIdentifier, edit.replyMarkup]),
+    [[71, mergeKeyboards.removed]],
+  );
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [undefined, undefined, mergeCallbackAnswers.usedQuestion],
+  );
+});
+
+test("pending checks ask the person to press the button again instead of asking the question", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    github: mergeGithub({
+      checkRuns: [{ name: "Validate", status: "in_progress" }],
+    }),
+    updates: [mergeClick(100, 51)],
+  });
+
+  assert.deepEqual(replies, [mergeReports.checksPending]);
+  assert.deepEqual(merges, []);
+});
+
+test("a delivered preview with an unreported CI result asks the editor to retry", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    ciNoticePending: true,
+    updates: [mergeClick(100, 51)],
+  });
+  assert.deepEqual(replies, [mergeReports.checksPending]);
+  assert.deepEqual(merges, []);
+});
+
+test("a denied click receives a private answer in Catalan", async (context) => {
+  const { answers, replies, merges } = await runMergeCommand(context, {
+    membershipAtAdmission: "left",
+    updates: [mergeClick(100, 51)],
+  });
+  assert.deepEqual(
+    answers.map(({ text }) => text),
+    ["No pots fer servir aquest botó."],
+  );
+  assert.deepEqual(replies, []);
+  assert.deepEqual(merges, []);
+});
+
+test("work of the topic between the question and the click ends the question", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    updates: [mergeClick(100, 51)],
+    followups: [
+      topicMessage(101, "afegeix una prova sintètica"),
+      mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+    ],
+  });
+
+  assert.equal(replies[0], mergeReports.question);
+  assert.equal(replies.at(-1), mergeReports.staleQuestion);
+  assert.deepEqual(merges, []);
+});
+
+test("a click on a notice the service does not have is answered privately and becomes no work", async (context) => {
+  const { replies, merges, answers } = await runMergeCommand(context, {
+    updates: [mergeClick(100, 99)],
+  });
+  // No question, no merge and no topic message: the click was answered in
+  // private and never became an instruction.
+  assert.deepEqual(replies, []);
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [mergeCallbackAnswers.staleNotice],
+  );
   assert.deepEqual(merges, []);
 });
 

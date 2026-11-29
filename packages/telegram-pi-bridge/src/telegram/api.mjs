@@ -220,7 +220,7 @@ export class TelegramApi {
       {
         offset,
         timeout: timeoutSeconds,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       },
       {
         signal,
@@ -290,6 +290,37 @@ export class TelegramApi {
     );
   }
 
+  async answerCallbackQuery({ callbackIdentifier, text, signal }) {
+    return this.#call(
+      "answerCallbackQuery",
+      { callback_query_id: callbackIdentifier, text },
+      {
+        signal,
+        timeoutMilliseconds: Math.min(3000, this.#requestTimeoutMilliseconds),
+      },
+    );
+  }
+
+  async editMessageReplyMarkup({
+    chatIdentifier,
+    messageIdentifier,
+    replyMarkup,
+    signal,
+  }) {
+    return this.#call(
+      "editMessageReplyMarkup",
+      {
+        chat_id: chatIdentifier,
+        message_id: messageIdentifier,
+        reply_markup: replyMarkup,
+      },
+      {
+        signal,
+        timeoutMilliseconds: Math.min(3000, this.#requestTimeoutMilliseconds),
+      },
+    );
+  }
+
   /**
    * A rate-limited send is repeated once after the wait Telegram asks for, when
    * that wait fits in the deadline shared by both attempts.
@@ -299,12 +330,14 @@ export class TelegramApi {
     messageThreadIdentifier,
     text,
     disableLinkPreview,
+    replyMarkup,
     signal,
   }) {
     const body = {
       chat_id: chatIdentifier,
       message_thread_id: messageThreadIdentifier,
       text,
+      ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
       ...(disableLinkPreview === true
         ? { link_preview_options: { is_disabled: true } }
         : {}),

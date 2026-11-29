@@ -51,7 +51,7 @@ async function withFakeTelegram(handler, run) {
   }
 }
 
-test("requests the next updates with long polling and message updates only", async () => {
+test("requests the next updates with long polling and message and callback updates", async () => {
   await withFakeTelegram(
     () => ({ payload: { ok: true, result: [] } }),
     async ({ api, requests }) => {
@@ -62,7 +62,7 @@ test("requests the next updates with long polling and message updates only", asy
       assert.deepEqual(requests[0].body, {
         offset: 77,
         timeout: 25,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       });
     },
   );
@@ -102,6 +102,56 @@ test("sends the answer to the originating forum topic", async () => {
         message_thread_id: 7,
         text: "Fet: PR #200",
       });
+    },
+  );
+});
+
+test("sends, answers and removes inline keyboards", async () => {
+  await withFakeTelegram(
+    () => ({ payload: { ok: true, result: true } }),
+    async ({ api, requests }) => {
+      const chatIdentifier = "-1001234567890";
+      const replyMarkup = {
+        inline_keyboard: [[{ text: "Publicar", callback_data: "publish" }]],
+      };
+      await api.sendMessage({
+        chatIdentifier,
+        messageThreadIdentifier: 7,
+        text: "Preview",
+        replyMarkup,
+      });
+      await api.answerCallbackQuery({
+        callbackIdentifier: "click",
+        text: "Avís",
+      });
+      await api.editMessageReplyMarkup({
+        chatIdentifier,
+        messageIdentifier: 60,
+        replyMarkup: { inline_keyboard: [] },
+      });
+      assert.deepEqual(
+        requests.map(({ url, body }) => [url.split("/").at(-1), body]),
+        [
+          [
+            "sendMessage",
+            {
+              chat_id: chatIdentifier,
+              message_thread_id: 7,
+              text: "Preview",
+              reply_markup: replyMarkup,
+            },
+          ],
+          ["answerCallbackQuery", { callback_query_id: "click", text: "Avís" }],
+          [
+            "editMessageReplyMarkup",
+            {
+              chat_id: chatIdentifier,
+              message_id: 60,
+              reply_markup: { inline_keyboard: [] },
+            },
+          ],
+        ],
+      );
     },
   );
 });

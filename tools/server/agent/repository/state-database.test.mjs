@@ -33,6 +33,7 @@ test("creates the schema once, beside the tables of the admission queue", (conte
   assert.equal(database.prepare("PRAGMA user_version").get().user_version, 1);
   assert.deepEqual(tableNames(database), [
     "imported_databases",
+    "instruction_callbacks",
     "instructions",
     "merge_questions",
     "merge_requests",

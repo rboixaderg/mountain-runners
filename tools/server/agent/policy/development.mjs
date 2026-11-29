@@ -24,6 +24,7 @@ export const maintainerAttentionAction = "maintainer_attention";
 export const previewUnconfirmedReason = "previewUnconfirmed";
 
 export const bridgeMessages = {
+  callbackDenied: "No pots fer servir aquest botó.",
   acknowledgement: () => workingNotice,
   queueFull:
     "Ara mateix hi ha massa feina a la cua i no he pogut començar aquesta petició. Torna-ho a provar quan acabi la feina en curs.",
@@ -301,6 +302,7 @@ export function buildInstructionPrompt(
     "- Set `published: true` and `publishedAt` to the current instant only when a person explicitly asks to publish that post in this conversation, for example with «publica-la». That explicit request is the editorial approval of that post; the merge of the change stays human.",
     `- Current instant, in Europe/Madrid with its offset: ${currentInstant}. Use exactly this value for a publication timestamp.`,
     "- When you publish a post, tell the person in plain words that it will be visible on the website once the change is merged.",
+    "- If someone asks how to publish the change on the website, tell them to press «Publicar al web» on the preview notice of the topic. Never ask for a written confirmation and never say that a message authorizes the merge: the service asks its own question.",
     "- Write the Spanish and English variants only when the person asks for them; otherwise write only Catalan.",
     "",
     "Saving and preview:",
@@ -796,16 +798,69 @@ export const previewNotes = {
     `Preview de la PR #${pullRequestNumber} (commit ${shortCommit(commit)}) sense confirmació dins del termini: no hi ha cap adreça confirmada.`,
 };
 
+// The only decision a confirmation button carries: which action the service
+// applies to the records it already has. A button never names a pull request or
+// a commit, so a click can never select them.
+export const mergeCallbackActions = Object.freeze({
+  publish: "merge:publish",
+  confirm: "merge:confirm",
+  cancel: "merge:cancel",
+});
+
+const maximumCallbackBytes = 64;
+
+for (const data of Object.values(mergeCallbackActions)) {
+  if (Buffer.byteLength(data) > maximumCallbackBytes) {
+    throw new Error(`Callback data longer than ${maximumCallbackBytes} bytes.`);
+  }
+}
+
+// The keyboards of the two steps. The question removes every button it owns, so
+// a second click cannot repeat an action that already ended.
+const removedKeyboard = { inline_keyboard: [] };
+
+export const mergeKeyboards = Object.freeze({
+  notice: {
+    inline_keyboard: [
+      [
+        {
+          text: "Publicar al web",
+          callback_data: mergeCallbackActions.publish,
+        },
+      ],
+    ],
+  },
+  question: {
+    inline_keyboard: [
+      [
+        {
+          text: "Sí, publicar a producció",
+          callback_data: mergeCallbackActions.confirm,
+        },
+        { text: "Cancel·lar", callback_data: mergeCallbackActions.cancel },
+      ],
+    ],
+  },
+  removed: removedKeyboard,
+});
+
 // Replies of the deterministic /merge handler. Each one that concerns a change
 // names its proposal number, and a merge says that the proposal is merged. The
 // merge commit and the checks stay in the private trace and in the service note.
 export const mergeReports = {
   question:
-    "Segur que vols donar aquesta feina per acabada? Si confirmes, els canvis d'aquesta versió es fusionaran i es publicaran a producció si el desplegament acaba bé. Respon «Sí, a producció» a aquest missatge per confirmar.",
+    "Segur que vols donar aquesta feina per acabada? Si confirmes, els canvis d'aquesta versió es fusionaran i es publicaran a producció si el desplegament acaba bé. Prem «Sí, publicar a producció» per confirmar.",
+  questionSendFailed:
+    "No he pogut enviar la pregunta de confirmació. No s'ha fusionat res. Torna a prémer «Publicar al web».",
   staleQuestion:
     "Aquesta pregunta ja no correspon a la feina vigent. No s'ha fusionat res.",
   invalidQuestion:
-    "Aquesta confirmació no és vàlida. No s'ha fusionat res. Torna a respondre «La feina està validada» a l'últim avís de la preview.",
+    "Aquesta confirmació no és vàlida. No s'ha fusionat res. Torna a prémer «Publicar al web» a l'últim avís de la preview.",
+  staleNotice:
+    "Aquest avís ja no és el vigent de la preview. No s'ha fusionat res; fes servir el botó «Publicar al web» de l'últim avís.",
+  checksPending:
+    "Les comprovacions d'aquesta versió encara s'estan acabant. No s'ha fusionat res; torna a prémer «Publicar al web» d'aquí uns minuts.",
+  cancelled: "No he fusionat res. La feina continua com estava.",
   usage:
     "Per fusionar, escriu `/merge` o `/merge` amb el número de la proposta. Si el servei et demana confirmar un intent anterior, copia i envia exactament la comanda que t'ha donat, amb el número de la proposta i el codi del canvi. No s'ha fusionat res.",
   membershipRevoked:
@@ -885,6 +940,22 @@ export const mergeReports = {
       `GitHub mostra la proposta #${pullRequestNumber} fusionada. Un merge anterior havia quedat sense confirmar.`,
       mergedReviewLineText({ pullRequestUrl, mergeCommit }),
     ].join("\n"),
+};
+
+// The private answer of a confirmation button. Only the person who pressed it
+// reads it: the topic receives nothing and the question keeps its state.
+export const mergeCallbackAnswers = {
+  otherMember:
+    "Aquest botó no és per a tu. La pregunta continua vigent per a la persona que ha iniciat la validació.",
+  unknownAction: "Aquest botó no és vàlid. No s'ha fet res.",
+  staleNotice:
+    "Aquest avís ja no és el vigent. No s'ha fet res; fes servir el botó de l'últim avís de la preview.",
+  usedQuestion:
+    "Aquesta pregunta ja s'ha fet servir. No he fusionat res de nou.",
+  expiredQuestion:
+    "Aquesta pregunta ha caducat. No he fusionat res; torna a prémer «Publicar al web» a l'últim avís.",
+  invalidQuestion:
+    "Aquesta pregunta ja no és vàlida. No he fusionat res; torna a prémer «Publicar al web» a l'últim avís.",
 };
 
 // Resolutions of an interrupted external result. A person chooses one after

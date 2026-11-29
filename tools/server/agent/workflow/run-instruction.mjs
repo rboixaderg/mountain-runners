@@ -1514,15 +1514,13 @@ export function createInstructionRunner({
       if (mergeCommand !== null) {
         return await runMergeCommand(request, mergeCommand, { signal });
       }
-      const confirmation = requestMergeConfirmation.contextualIntent(request);
-      if (confirmation !== null) {
-        // Not awaited: a rejection of the confirmation reaches the caller as it
-        // is, not as a failed instruction.
-        return requestMergeConfirmation.handleConfirmation(
-          request,
-          confirmation,
-          { signal },
-        );
+      // A button click is decided by the service before the model is considered:
+      // its data selects one server action, and an unknown one is answered here
+      // instead of becoming a prompt.
+      if (request.callbackData !== undefined) {
+        return await requestMergeConfirmation.handleCallback(request, {
+          signal,
+        });
       }
       return await runTopicTurn(turn);
     } catch (error) {

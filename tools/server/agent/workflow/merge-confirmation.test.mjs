@@ -6,11 +6,15 @@ import { test } from "node:test";
 import { InspectableMergeRequestStore } from "../repository/test-support/merge-request-state.mjs";
 import { openDatabase } from "../repository/sqlite.mjs";
 import {
+  mergeCallbackAnswers,
+  mergeCallbackActions,
+  mergeKeyboards,
+  mergeReports,
+} from "../policy/development.mjs";
+import {
   createMergeRequests,
-  mergeConfirmationIntent,
   mergeQuestionLifetimeMilliseconds,
 } from "./merge-request.mjs";
-import { mergeReports } from "../policy/development.mjs";
 import {
   deliveredPreviews,
   mergedPullRequest,
@@ -22,6 +26,7 @@ const repository = "rboixaderg/mountain-runners";
 const groupIdentifier = "-1001234567890";
 const sessionKey = `${groupIdentifier}:7`;
 const memberIdentifier = 555;
+const otherMemberIdentifier = 556;
 const pullRequestNumber = 200;
 const commit = "a".repeat(40);
 const mergeCommit = "b".repeat(40);
@@ -35,8 +40,6 @@ const mergedTarget = {
 const publicationUpdateIdentifier = 12;
 const noticeMessageIdentifier = 800;
 const questionMessageIdentifier = 900;
-const validationText = "La feina està validada";
-const confirmationText = "Sí, a producció";
 
 function deliveredPreviewRow({
   publicationUpdate = publicationUpdateIdentifier,
@@ -89,6 +92,7 @@ function setup(context, { github = mergeGithub() } = {}) {
   const intervening = { value: false, calls: [] };
   const telegram = {
     sendError: null,
+    editError: null,
     messageIdentifier: questionMessageIdentifier,
     onSend: null,
     async sendMessage(message) {
@@ -97,6 +101,12 @@ function setup(context, { github = mergeGithub() } = {}) {
       if (telegram.sendError) throw telegram.sendError;
       if (telegram.messageIdentifier === undefined) return {};
       return { message_id: telegram.messageIdentifier };
+    },
+    edits: [],
+    async editMessageReplyMarkup(edit) {
+      telegram.edits.push(edit);
+      if (telegram.editError) throw telegram.editError;
+      return true;
     },
   };
   const traces = [];
@@ -162,48 +172,58 @@ function setup(context, { github = mergeGithub() } = {}) {
   return scenario;
 }
 
-function validationRequest({
-  updateIdentifier = 20,
-  replyMessageIdentifier: reply = noticeMessageIdentifier,
-  authorIdentifier: member = memberIdentifier,
-} = {}) {
-  return {
-    updateIdentifier,
-    sessionKey,
-    authorIdentifier: member,
-    instruction: validationText,
-    replyMessageIdentifier: reply,
-  };
-}
-
-function confirmationRequest({
-  updateIdentifier = 21,
-  replyMessageIdentifier: reply = questionMessageIdentifier,
-  authorIdentifier: member = memberIdentifier,
-  instruction = confirmationText,
-} = {}) {
-  return {
-    updateIdentifier,
-    sessionKey,
-    authorIdentifier: member,
-    instruction,
-    replyMessageIdentifier: reply,
-  };
-}
-
-function validate(scenario, options = {}) {
-  const request = validationRequest(options);
-  return scenario.handler.handleConfirmation(
-    request,
-    mergeConfirmationIntent(request.instruction),
+function buttonEdits(scenario) {
+  return scenario.telegram.edits.map(
+    ({ chatIdentifier, messageIdentifier, replyMarkup }) => ({
+      chatIdentifier,
+      messageIdentifier,
+      replyMarkup,
+    }),
   );
 }
 
+function noticeClick({
+  updateIdentifier = 20,
+  messageIdentifier: message = noticeMessageIdentifier,
+  authorIdentifier: member = memberIdentifier,
+} = {}) {
+  return {
+    updateIdentifier,
+    sessionKey,
+    authorIdentifier: member,
+    instruction: "",
+    messageIdentifier: message,
+    callbackData: mergeCallbackActions.publish,
+  };
+}
+
+function questionClick({
+  updateIdentifier = 21,
+  messageIdentifier: message = questionMessageIdentifier,
+  authorIdentifier: member = memberIdentifier,
+  callbackData = mergeCallbackActions.confirm,
+} = {}) {
+  return {
+    updateIdentifier,
+    sessionKey,
+    authorIdentifier: member,
+    instruction: "",
+    messageIdentifier: message,
+    callbackData,
+  };
+}
+
+function publish(scenario, options = {}) {
+  return scenario.handler.handleCallback(noticeClick(options));
+}
+
 function confirm(scenario, options = {}) {
-  const request = confirmationRequest(options);
-  return scenario.handler.handleConfirmation(
-    request,
-    mergeConfirmationIntent(request.instruction),
+  return scenario.handler.handleCallback(questionClick(options));
+}
+
+function cancel(scenario, options = {}) {
+  return scenario.handler.handleCallback(
+    questionClick({ ...options, callbackData: mergeCallbackActions.cancel }),
   );
 }
 
@@ -232,119 +252,42 @@ function storedQuestion(scenario, identifier = questionMessageIdentifier) {
   });
 }
 
-test("recognises only the closed validation literal and the normalized confirmation reply", () => {
-  for (const text of [
-    "Sí, a producció",
-    "sí, a producció",
-    "  SÍ, A PRODUCCIÓ  ",
-    "\tSí, a producció\n",
-    "si, produccio",
-    "sí, Produccio",
-    "Si, a produccio",
-    "si a produccio",
-    "si produccio",
-    "si,produccio",
-    "Sí ,  a   producció!",
-    "Sí, a producció.",
-    "SI, PRODUCCIO!!!",
-  ]) {
-    assert.equal(mergeConfirmationIntent(text), "confirm", text);
-  }
-  for (const text of [
-    "La feina està validada",
-    "la feina està validada",
-    "  La feina   està validada  ",
-    "La feina està validada.",
-    "La feina està validada!!!",
-  ]) {
-    assert.equal(mergeConfirmationIntent(text), "validate", text);
-  }
-  for (const text of [
+test("a button carries only one of the server actions", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+
+  for (const data of [
+    "merge:publish:200:a",
+    "publish",
     "",
-    "Perfecte",
-    "Sí",
-    "sí",
-    "si",
-    "Sí gràcies",
-    "a producció",
-    "producció",
-    "Sí, a producció?",
-    "No, a producció",
-    "Sí, a producció ara",
-    "La feina està validada, si us plau",
-    "He fet la feina està validada",
+    "merge:",
+    "merge:confirm ",
+    `merge:confirm:${pullRequestNumber}:${commit}`,
   ]) {
-    assert.equal(mergeConfirmationIntent(text), null, text);
+    const result = await scenario.handler.handleCallback({
+      ...questionClick({ callbackData: data }),
+    });
+    assertQuiet(result);
   }
-});
 
-test("contextualIntent matches the current preview notice or any confirmation reply", async (context) => {
-  const scenario = setup(context);
-  assert.equal(
-    scenario.handler.contextualIntent(validationRequest()),
-    null,
-    "validation without a delivered preview follows ordinary conversation",
-  );
-
-  scenario.deliverPreview();
-  assert.equal(
-    scenario.handler.contextualIntent(validationRequest()),
-    "validate",
-  );
-  assert.equal(
-    scenario.handler.contextualIntent(
-      validationRequest({
-        replyMessageIdentifier: noticeMessageIdentifier + 1,
-      }),
-    ),
-    null,
-    "validation replying to another bot message follows ordinary conversation",
-  );
-  assert.equal(
-    scenario.handler.contextualIntent(
-      validationRequest({ replyMessageIdentifier: null }),
-    ),
-    null,
-  );
-  assert.equal(
-    scenario.handler.contextualIntent(confirmationRequest()),
-    "confirm",
-    "a confirmation reply without a stored question never reaches the model",
-  );
-  assert.equal(
-    scenario.handler.contextualIntent(
-      confirmationRequest({ replyMessageIdentifier: null }),
-    ),
-    null,
-  );
-
-  await validate(scenario);
-  assert.equal(
-    scenario.handler.contextualIntent(
-      confirmationRequest({ instruction: "si, produccio" }),
-    ),
-    "confirm",
-  );
-
-  scenario.deliverPreview(
-    deliveredPreviewRow({ notice: 801, publicationUpdate: 13 }),
-  );
-  assert.equal(
-    scenario.handler.contextualIntent(validationRequest()),
-    null,
-    "validation replying to a superseded notice is no longer contextual",
+  assert.equal(scenario.attempts.length, 0);
+  assert.deepEqual(scenario.github.merges, []);
+  assert.deepEqual(
+    scenario.traces.map((entry) => entry.detail),
+    Array.from({ length: 6 }, () => "unknown_action"),
   );
 });
 
-test("asks the fixed question as a reply to the delivered notice", async (context) => {
+test("pressing Publicar al web on the current notice asks the fixed question with its two buttons", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
 
-  const result = await validate(scenario);
+  const result = await publish(scenario);
 
-  assert.deepEqual(result, { outcome: "merge_context" });
+  assertQuiet(result);
   assert.equal(scenario.attempts.length, 1);
   assert.equal(scenario.attempts[0].text, mergeReports.question);
+  assert.deepEqual(scenario.attempts[0].replyMarkup, mergeKeyboards.question);
   assert.equal(scenario.attempts[0].chatIdentifier, Number(groupIdentifier));
   assert.equal(scenario.attempts[0].messageThreadIdentifier, 7);
   const question = storedQuestion(scenario);
@@ -361,36 +304,31 @@ test("asks the fixed question as a reply to the delivered notice", async (contex
   assert.deepEqual(scenario.github.merges, []);
 });
 
-for (const [name, { deliver = true, prepare, options }] of [
-  ["a reply to another message", { options: { replyMessageIdentifier: 801 } }],
+for (const [name, options, expected] of [
   [
-    "a reply without an identifier",
-    { options: { replyMessageIdentifier: null } },
+    "a click on another message",
+    { messageIdentifier: 801 },
+    mergeReports.staleNotice,
   ],
   [
-    "a reply with a zero identifier",
-    { options: { replyMessageIdentifier: 0 } },
+    "a click without a message identifier",
+    { messageIdentifier: null },
+    mergeReports.staleNotice,
   ],
-  ["no delivered notice", { deliver: false }],
   [
-    "a substituted delivered notice",
-    {
-      deliver: false,
-      prepare: (scenario) =>
-        scenario.deliverPreview(
-          deliveredPreviewRow({ notice: 801, publicationUpdate: 13 }),
-        ),
-    },
+    "a click on message zero",
+    { messageIdentifier: 0 },
+    mergeReports.staleNotice,
   ],
 ]) {
   test(`does not ask the question for ${name}`, async (context) => {
     const scenario = setup(context);
-    if (deliver) scenario.deliverPreview();
-    prepare?.(scenario);
+    scenario.deliverPreview();
 
-    const result = await validate(scenario, options);
+    const result = await publish(scenario, options);
 
-    assert.deepEqual(result, { outcome: "merge_context" });
+    assert.equal(result.outcome, "merge_context");
+    assert.equal(result.report, expected);
     assert.equal(scenario.attempts.length, 0);
     assert.equal(storedQuestion(scenario), undefined);
     assert.deepEqual(scenario.github.merges, []);
@@ -398,6 +336,30 @@ for (const [name, { deliver = true, prepare, options }] of [
 }
 
 for (const [name, prepare] of [
+  ["no delivered notice", (scenario) => scenario.clearPreview()],
+  [
+    "a substituted delivered notice",
+    (scenario) =>
+      scenario.deliverPreview(
+        deliveredPreviewRow({ notice: 801, publicationUpdate: 13 }),
+      ),
+  ],
+]) {
+  test(`does not ask the question for ${name}`, async (context) => {
+    const scenario = setup(context);
+    prepare(scenario);
+
+    const result = await publish(scenario);
+
+    assert.equal(result.outcome, "merge_context");
+    assert.equal(result.report, mergeReports.staleNotice);
+    assert.equal(scenario.attempts.length, 0);
+    assert.equal(storedQuestion(scenario), undefined);
+    assert.deepEqual(scenario.github.merges, []);
+  });
+}
+
+for (const [name, prepare, expected] of [
   [
     "a pull request that is not mergeable",
     (scenario) => {
@@ -405,18 +367,21 @@ for (const [name, prepare] of [
         mergeableState: "blocked",
       });
     },
+    mergeReports.notClean(target),
   ],
   [
     "a pull request without the preview label",
     (scenario) => {
       scenario.github.pullRequest = openPullRequest({ previewLabeled: false });
     },
+    mergeReports.noPreviewLabel(target),
   ],
   [
     "a revoked preview",
     (scenario) => {
       scenario.github.pullRequest = openPullRequest({ previewRevoked: true });
     },
+    mergeReports.previewRevoked(target),
   ],
   [
     "a moved head",
@@ -425,6 +390,7 @@ for (const [name, prepare] of [
         headSha: "c".repeat(40),
       });
     },
+    mergeReports.headMoved(target),
   ],
   [
     "checks that are not green",
@@ -433,12 +399,31 @@ for (const [name, prepare] of [
         { name: "Validate", status: "completed", conclusion: "failure" },
       ];
     },
+    mergeReports.checksNotGreen(target),
+  ],
+  [
+    "a pending CI publication even when live checks are green",
+    (scenario) => {
+      scenario.deliverPreview({
+        ...deliveredPreviewRow(),
+        ci_state: "pending",
+      });
+    },
+    mergeReports.checksPending,
+  ],
+  [
+    "checks that are still running",
+    (scenario) => {
+      scenario.github.checkRuns = [{ name: "Validate", status: "in_progress" }];
+    },
+    mergeReports.checksPending,
   ],
   [
     "newer work in the topic",
     (scenario) => {
       scenario.newerWork.value = true;
     },
+    mergeReports.newerWork(target),
   ],
   [
     "an open merge of the pull request",
@@ -451,6 +436,7 @@ for (const [name, prepare] of [
         commitSha: commit,
       });
     },
+    mergeReports.alreadyInProgress(target),
   ],
   [
     "a person who is no longer a member",
@@ -460,6 +446,7 @@ for (const [name, prepare] of [
         reason: "not_a_group_member",
       };
     },
+    mergeReports.membershipRevoked,
   ],
 ]) {
   test(`does not ask the question for ${name}`, async (context) => {
@@ -467,21 +454,22 @@ for (const [name, prepare] of [
     scenario.deliverPreview();
     prepare(scenario);
 
-    const result = await validate(scenario);
+    const result = await publish(scenario);
 
-    assert.deepEqual(result, { outcome: "merge_context" });
+    assert.equal(result.outcome, "merge_context");
+    assert.equal(result.report, expected);
     assert.equal(scenario.attempts.length, 0);
     assert.equal(storedQuestion(scenario), undefined);
     assert.deepEqual(scenario.github.merges, []);
   });
 }
 
-test("validating a pull request that changes infrastructure refuses instead of asking", async (context) => {
+test("pressing Publicar al web on a pull request that changes infrastructure refuses instead of asking", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
   scenario.github.changedPaths = ["apps/web/package.json"];
 
-  const result = await validate(scenario);
+  const result = await publish(scenario);
 
   assert.equal(result.outcome, "merge_context");
   assert.equal(
@@ -497,13 +485,30 @@ test("validating a pull request that changes infrastructure refuses instead of a
   );
 });
 
+test("a failed question send reports that the member can retry without authorizing a merge", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+  scenario.telegram.sendError = new Error("network");
+
+  const result = await publish(scenario);
+
+  assert.equal(scenario.attempts.length, 1);
+  assert.equal(storedQuestion(scenario), undefined);
+  assert.deepEqual(scenario.github.merges, []);
+  assert.equal(
+    result.report,
+    "No he pogut enviar la pregunta de confirmació. No s'ha fusionat res. Torna a prémer «Publicar al web».",
+  );
+  assert.equal(scenario.traces.at(-1)?.action, "merge_refused");
+  assert.equal(
+    scenario.traces.at(-1)?.detail,
+    "question_send_failed #200 aaaaaaa",
+  );
+  assertInvalidQuestion(await confirm(scenario));
+  assert.deepEqual(scenario.github.merges, []);
+});
+
 for (const [name, configureSend] of [
-  [
-    "a failed send",
-    (telegram) => {
-      telegram.sendError = new Error("network");
-    },
-  ],
   [
     "a send without an identifier",
     (telegram) => {
@@ -534,7 +539,7 @@ for (const [name, configureSend] of [
     scenario.deliverPreview();
     configureSend(scenario.telegram);
 
-    await validate(scenario);
+    await publish(scenario);
 
     assert.equal(scenario.attempts.length, 1);
     assert.equal(storedQuestion(scenario), undefined);
@@ -555,22 +560,18 @@ test("a notice replaced while the question is sent is not stored", async (contex
     );
   };
 
-  await validate(scenario);
+  await publish(scenario);
 
   assert.equal(scenario.attempts.length, 1);
   assert.equal(storedQuestion(scenario), undefined);
-  assert.equal(
-    scenario.handler.contextualIntent(confirmationRequest()),
-    "confirm",
-  );
   assertInvalidQuestion(await confirm(scenario));
   assert.deepEqual(scenario.github.merges, []);
 });
 
-test("the matching reply from the same member merges the pinned preview once", async (context) => {
+test("the matching click from the same member merges the pinned preview once and removes the buttons", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
 
   const result = await confirm(scenario);
 
@@ -581,6 +582,13 @@ test("the matching reply from the same member merges the pinned preview once", a
   ]);
   assert.equal(scenario.store.state(21), "merged");
   assert.notEqual(storedQuestion(scenario).consumed_at, null);
+  assert.deepEqual(buttonEdits(scenario), [
+    {
+      chatIdentifier: Number(groupIdentifier),
+      messageIdentifier: questionMessageIdentifier,
+      replyMarkup: mergeKeyboards.removed,
+    },
+  ]);
 
   const repeated = await confirm(scenario, { updateIdentifier: 22 });
 
@@ -589,32 +597,85 @@ test("the matching reply from the same member merges the pinned preview once", a
     { number: pullRequestNumber, sha: commit },
   ]);
   assert.equal(scenario.store.state(22), undefined);
+  assert.equal(scenario.telegram.edits.length, 1);
+});
+
+test("a keyboard that cannot be removed does not change the merge result", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+  await publish(scenario);
+  scenario.telegram.editError = new Error("message can't be edited");
+
+  const result = await confirm(scenario);
+
+  assert.equal(result.report, mergeReports.merged(mergedTarget));
+  assert.deepEqual(scenario.github.merges, [
+    { number: pullRequestNumber, sha: commit },
+  ]);
+  assert.equal(scenario.telegram.edits.length, 1);
+});
+
+test("cancelling merges nothing and ends the question", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+  await publish(scenario);
+
+  const result = await cancel(scenario);
+
+  assert.deepEqual(result, {
+    outcome: "merge_context",
+    report: mergeReports.cancelled,
+  });
+  assert.deepEqual(scenario.github.merges, []);
+  assert.notEqual(storedQuestion(scenario).consumed_at, null);
+  assert.deepEqual(buttonEdits(scenario), [
+    {
+      chatIdentifier: Number(groupIdentifier),
+      messageIdentifier: questionMessageIdentifier,
+      replyMarkup: mergeKeyboards.removed,
+    },
+  ]);
+
+  assertAlreadyHandled(await confirm(scenario, { updateIdentifier: 22 }));
+  assert.deepEqual(scenario.github.merges, []);
 });
 
 for (const [name, options, assertResult] of [
   [
     "an unknown question identifier",
-    { replyMessageIdentifier: 901 },
+    { messageIdentifier: 901 },
     assertInvalidQuestion,
   ],
   [
-    "a reply to the notice instead of the question",
-    { replyMessageIdentifier: noticeMessageIdentifier },
+    "a click on the notice instead of the question",
+    { messageIdentifier: noticeMessageIdentifier },
     assertInvalidQuestion,
   ],
-  ["a standalone reply", { replyMessageIdentifier: null }, assertQuiet],
-  ["another member", { authorIdentifier: 556 }, assertQuiet],
+  [
+    "a click without a message identifier",
+    { messageIdentifier: null },
+    assertInvalidQuestion,
+  ],
+  ["another member", { authorIdentifier: otherMemberIdentifier }, assertQuiet],
+  [
+    "another member cancelling",
+    { authorIdentifier: otherMemberIdentifier, callbackData: "merge:cancel" },
+    assertQuiet,
+  ],
 ]) {
   test(`does not merge from ${name}`, async (context) => {
     const scenario = setup(context);
     scenario.deliverPreview();
-    await validate(scenario);
+    await publish(scenario);
 
-    const result = await confirm(scenario, options);
+    const result = await scenario.handler.handleCallback(
+      questionClick(options),
+    );
 
     assertResult(result);
     assert.deepEqual(scenario.github.merges, []);
     assert.equal(storedQuestion(scenario).consumed_at, null);
+    assert.deepEqual(buttonEdits(scenario), []);
   });
 }
 
@@ -626,7 +687,7 @@ for (const [name, age, expectedMerges] of [
     context.mock.timers.enable({ apis: ["Date"], now: 0 });
     const scenario = setup(context);
     scenario.deliverPreview();
-    await validate(scenario);
+    await publish(scenario);
     context.mock.timers.setTime(age);
 
     const result = await confirm(scenario);
@@ -640,22 +701,22 @@ for (const [name, age] of [
   ["while the question is valid", mergeQuestionLifetimeMilliseconds - 1],
   ["after expiry", mergeQuestionLifetimeMilliseconds],
 ]) {
-  test(`validating again ${name} asks a new question and retires the old one`, async (context) => {
+  test(`pressing the button again ${name} asks a new question and retires the old one`, async (context) => {
     context.mock.timers.enable({ apis: ["Date"], now: 0 });
     const scenario = setup(context);
     scenario.deliverPreview();
-    await validate(scenario);
+    await publish(scenario);
     context.mock.timers.setTime(age);
     scenario.telegram.messageIdentifier = 901;
 
-    await validate(scenario, { updateIdentifier: 22 });
+    await publish(scenario, { updateIdentifier: 22 });
 
     assert.equal(scenario.attempts.length, 2);
     assertInvalidQuestion(await confirm(scenario, { updateIdentifier: 23 }));
     assert.deepEqual(scenario.github.merges, []);
     await confirm(scenario, {
       updateIdentifier: 24,
-      replyMessageIdentifier: 901,
+      messageIdentifier: 901,
     });
     assert.deepEqual(scenario.github.merges, [
       { number: pullRequestNumber, sha: commit },
@@ -667,7 +728,7 @@ test("a used confirmation repeated after the lifetime was already handled", asyn
   context.mock.timers.enable({ apis: ["Date"], now: 0 });
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   await confirm(scenario);
   context.mock.timers.setTime(mergeQuestionLifetimeMilliseconds);
 
@@ -678,7 +739,7 @@ test("a used confirmation repeated after the lifetime was already handled", asyn
 test("a question with an unreadable date never merges", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   const database = openDatabase(scenario.storePath);
   database.exec("UPDATE merge_questions SET created_at = 'unreadable'");
   database.close();
@@ -687,12 +748,15 @@ test("a question with an unreadable date never merges", async (context) => {
   assert.deepEqual(scenario.github.merges, []);
 });
 
-test("another member's reply leaves the question for the member it was fixed to", async (context) => {
+test("another member's click leaves the question for the member it was fixed to", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
 
-  await confirm(scenario, { authorIdentifier: 556 });
+  await confirm(scenario, {
+    authorIdentifier: otherMemberIdentifier,
+    updateIdentifier: 22,
+  });
   assert.deepEqual(scenario.github.merges, []);
   assert.equal(storedQuestion(scenario).consumed_at, null);
 
@@ -785,7 +849,7 @@ for (const [name, prepare, expected] of [
   test(`a confirmation is refused when ${name}`, async (context) => {
     const scenario = setup(context);
     scenario.deliverPreview();
-    await validate(scenario);
+    await publish(scenario);
     prepare(scenario);
 
     const result = await confirm(scenario);
@@ -800,7 +864,7 @@ for (const [name, prepare, expected] of [
 test("a confirmation with intervening instructions names the exact range", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   scenario.intervening.value = true;
 
   await confirm(scenario);
@@ -871,7 +935,7 @@ for (const [
   test(`the confirmation handles ${name} without merging again`, async (context) => {
     const scenario = setup(context);
     scenario.deliverPreview();
-    await validate(scenario);
+    await publish(scenario);
     seedPrevious(scenario);
 
     const result = await confirm(scenario);
@@ -890,7 +954,7 @@ for (const [
 test("a restart keeps the question usable and never consumes it twice", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   assert.equal(storedQuestion(scenario).consumed_at, null);
 
   scenario.reopen();
@@ -914,8 +978,8 @@ test("a restart keeps the question usable and never consumes it twice", async (c
 test("re-verifies membership at confirmation and leaves the question unconsumed when denied", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
-  const readsAfterValidation = scenario.github.reads;
+  await publish(scenario);
+  const readsAfterPublish = scenario.github.reads;
 
   scenario.membership.result = {
     verified: false,
@@ -924,7 +988,7 @@ test("re-verifies membership at confirmation and leaves the question unconsumed 
   const revoked = await confirm(scenario, { updateIdentifier: 21 });
   assert.equal(revoked.outcome, "merge_context");
   assert.equal(revoked.report, mergeReports.membershipRevoked);
-  assert.equal(scenario.github.reads, readsAfterValidation);
+  assert.equal(scenario.github.reads, readsAfterPublish);
   assert.deepEqual(scenario.github.merges, []);
   assert.equal(storedQuestion(scenario).consumed_at, null);
 
@@ -935,15 +999,12 @@ test("re-verifies membership at confirmation and leaves the question unconsumed 
   const unavailable = await confirm(scenario, { updateIdentifier: 22 });
   assert.equal(unavailable.outcome, "merge_context");
   assert.equal(unavailable.report, mergeReports.membershipUnavailable);
-  assert.equal(scenario.github.reads, readsAfterValidation);
+  assert.equal(scenario.github.reads, readsAfterPublish);
   assert.deepEqual(scenario.github.merges, []);
   assert.equal(storedQuestion(scenario).consumed_at, null);
 
   scenario.membership.result = { verified: true, status: "member" };
-  const retried = await confirm(scenario, {
-    updateIdentifier: 23,
-    instruction: "si, produccio",
-  });
+  const retried = await confirm(scenario, { updateIdentifier: 23 });
   assert.equal(retried.outcome, "merge_context");
   assert.equal(retried.report, mergeReports.merged(mergedTarget));
   assert.deepEqual(scenario.github.merges, [
@@ -952,19 +1013,20 @@ test("re-verifies membership at confirmation and leaves the question unconsumed 
   assert.notEqual(storedQuestion(scenario).consumed_at, null);
 });
 
-test("refuses cleanly on GitHub read errors during validation and confirmation", async (context) => {
-  const validationScenario = setup(context);
-  validationScenario.deliverPreview();
-  validationScenario.github.readError = new Error("network");
+test("refuses cleanly on GitHub read errors when asking and confirming", async (context) => {
+  const publishScenario = setup(context);
+  publishScenario.deliverPreview();
+  publishScenario.github.readError = new Error("network");
 
-  const validationResult = await validate(validationScenario);
-  assert.deepEqual(validationResult, { outcome: "merge_context" });
-  assert.equal(validationScenario.attempts.length, 0);
-  assert.equal(storedQuestion(validationScenario), undefined);
+  const publishResult = await publish(publishScenario);
+  assert.equal(publishResult.outcome, "merge_context");
+  assert.equal(publishResult.report, mergeReports.unreadable(target));
+  assert.equal(publishScenario.attempts.length, 0);
+  assert.equal(storedQuestion(publishScenario), undefined);
 
   const confirmScenario = setup(context);
   confirmScenario.deliverPreview();
-  await validate(confirmScenario);
+  await publish(confirmScenario);
   confirmScenario.github.readError = new Error("network");
 
   const confirmResult = await confirm(confirmScenario);
@@ -977,7 +1039,7 @@ test("refuses cleanly on GitHub read errors during validation and confirmation",
 test("refuses confirmation when the pull request is already merged", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   scenario.github.pullRequest = mergedPullRequest();
 
   const result = await confirm(scenario);
@@ -988,12 +1050,12 @@ test("refuses confirmation when the pull request is already merged", async (cont
   assert.notEqual(storedQuestion(scenario).consumed_at, null);
 });
 
-test("records private trace actions without conversation text", async (context) => {
+test("records private trace actions without the text of the conversation", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
 
-  await validate(scenario);
-  await confirm(scenario, { instruction: "sí, Produccio" });
+  await publish(scenario);
+  await confirm(scenario);
 
   assert.deepEqual(
     scenario.traces.map((entry) => entry.action),
@@ -1019,7 +1081,7 @@ test("records private trace actions without conversation text", async (context) 
   }
 });
 
-test("validating a behind branch synchronises without the old question", async (context) => {
+test("pressing the button on a behind branch synchronises without the old question", async (context) => {
   const scenario = setup(context, {
     github: mergeGithub({
       pullRequest: openPullRequest({
@@ -1030,7 +1092,7 @@ test("validating a behind branch synchronises without the old question", async (
   });
   scenario.deliverPreview();
 
-  const result = await validate(scenario);
+  const result = await publish(scenario);
 
   assert.deepEqual(result, {
     ...scenario.synchronization.result,
@@ -1045,22 +1107,24 @@ test("validating a behind branch synchronises without the old question", async (
   );
 });
 
-for (const [name, prepare] of [
+for (const [name, prepare, options] of [
   [
     "a non-member",
     (scenario) => {
       scenario.membership.result = { verified: false, reason: "not_member" };
     },
+    {},
   ],
   [
     "newer work",
     (scenario) => {
       scenario.newerWork.value = true;
     },
+    {},
   ],
-  ["a reply to another message", () => {}],
+  ["a click on another notice", () => {}, { messageIdentifier: 801 }],
 ]) {
-  test(`validating a behind branch as ${name} never synchronises`, async (context) => {
+  test(`pressing the button on a behind branch as ${name} never synchronises`, async (context) => {
     const scenario = setup(context, {
       github: mergeGithub({
         pullRequest: openPullRequest({ mergeableState: "behind" }),
@@ -1069,22 +1133,17 @@ for (const [name, prepare] of [
     scenario.deliverPreview();
     prepare(scenario);
 
-    await validate(
-      scenario,
-      name === "a reply to another message"
-        ? { replyMessageIdentifier: 801 }
-        : {},
-    );
+    await publish(scenario, options);
 
     assert.deepEqual(scenario.synchronization.calls, []);
   });
 }
 
-test("validating an up to date branch still asks the question and never synchronises", async (context) => {
+test("pressing the button on an up to date branch asks the question and never synchronises", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
 
-  await validate(scenario);
+  await publish(scenario);
 
   assert.equal(scenario.attempts.length, 1);
   assert.deepEqual(scenario.synchronization.calls, []);
@@ -1093,7 +1152,7 @@ test("validating an up to date branch still asks the question and never synchron
 test("confirming after the branch fell behind synchronises instead of merging", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();
-  await validate(scenario);
+  await publish(scenario);
   scenario.github.pullRequest = openPullRequest({
     mergeableState: "behind",
     headRef: "work",
@@ -1108,22 +1167,168 @@ test("confirming after the branch fell behind synchronises instead of merging", 
   assert.notEqual(storedQuestion(scenario).consumed_at, null);
 });
 
-for (const intent of ["validate", "confirm"]) {
-  test(`${intent} preserves the unknown result of a synchronization push`, async (context) => {
+for (const step of ["publish", "confirm"]) {
+  test(`${step} preserves the unknown result of a synchronization push`, async (context) => {
     const scenario = setup(context);
     scenario.deliverPreview();
-    if (intent === "confirm") await validate(scenario);
+    if (step === "confirm") await publish(scenario);
     scenario.github.pullRequest = openPullRequest({ mergeableState: "behind" });
     scenario.synchronization.result = {
       outcome: "uncertain",
       report: "Push no confirmat.",
     };
 
-    const response = await (intent === "validate"
-      ? validate(scenario)
+    const response = await (step === "publish"
+      ? publish(scenario)
       : confirm(scenario));
 
     assert.deepEqual(response, scenario.synchronization.result);
     assert.deepEqual(scenario.github.merges, []);
   });
 }
+
+// The bridge asks the service before it admits a click, so an unusable button is
+// answered privately and never becomes an instruction.
+for (const [name, prepare, authorIdentifier, expected] of [
+  [
+    "the current notice of a verified member",
+    () => {},
+    memberIdentifier,
+    undefined,
+  ],
+  [
+    "a notice the service no longer has",
+    (scenario) => scenario.clearPreview(),
+    memberIdentifier,
+    mergeCallbackAnswers.staleNotice,
+  ],
+  [
+    "a notice another publication replaced",
+    (scenario) =>
+      scenario.deliverPreview(
+        deliveredPreviewRow({ notice: 801, publicationUpdate: 13 }),
+      ),
+    memberIdentifier,
+    mergeCallbackAnswers.staleNotice,
+  ],
+]) {
+  test(`the publish button is refused before admission for ${name}`, async (context) => {
+    const scenario = setup(context);
+    scenario.deliverPreview();
+    prepare(scenario);
+
+    assert.equal(
+      scenario.handler.callbackRefusal({
+        updateIdentifier: 30,
+        messageIdentifier: noticeMessageIdentifier,
+        sessionKey,
+        authorIdentifier,
+        callbackData: mergeCallbackActions.publish,
+      }),
+      expected,
+    );
+    assert.equal(scenario.attempts.length, 0);
+  });
+}
+
+for (const [name, prepare, authorIdentifier, message, expected] of [
+  [
+    "the author of the question",
+    () => {},
+    memberIdentifier,
+    questionMessageIdentifier,
+    undefined,
+  ],
+  [
+    "the author cancelling",
+    () => {},
+    memberIdentifier,
+    questionMessageIdentifier,
+    undefined,
+  ],
+  [
+    "another member",
+    () => {},
+    otherMemberIdentifier,
+    questionMessageIdentifier,
+    mergeCallbackAnswers.otherMember,
+  ],
+  [
+    "a message that is not a question",
+    () => {},
+    memberIdentifier,
+    901,
+    mergeCallbackAnswers.invalidQuestion,
+  ],
+  [
+    "a question that was already used",
+    (scenario) => {
+      scenario.store.consumeQuestion({
+        sessionKey,
+        questionMessageIdentifier,
+        authorIdentifier: memberIdentifier,
+      });
+    },
+    memberIdentifier,
+    questionMessageIdentifier,
+    mergeCallbackAnswers.usedQuestion,
+  ],
+]) {
+  test(`the confirm button is refused before admission for ${name}`, async (context) => {
+    const scenario = setup(context);
+    scenario.deliverPreview();
+    await publish(scenario);
+    prepare(scenario);
+
+    assert.equal(
+      scenario.handler.callbackRefusal({
+        updateIdentifier: 31,
+        messageIdentifier: message,
+        sessionKey,
+        authorIdentifier,
+        callbackData:
+          name === "the author cancelling"
+            ? mergeCallbackActions.cancel
+            : mergeCallbackActions.confirm,
+      }),
+      expected,
+    );
+    assert.equal(scenario.attempts.length, 1);
+  });
+}
+
+test("the confirm button is refused before admission once the question expired", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const scenario = setup(context);
+  scenario.deliverPreview();
+  await publish(scenario);
+  context.mock.timers.setTime(mergeQuestionLifetimeMilliseconds);
+
+  assert.equal(
+    scenario.handler.callbackRefusal({
+      updateIdentifier: 31,
+      messageIdentifier: questionMessageIdentifier,
+      sessionKey,
+      authorIdentifier: memberIdentifier,
+      callbackData: mergeCallbackActions.confirm,
+    }),
+    mergeCallbackAnswers.expiredQuestion,
+  );
+});
+
+test("an unknown button is refused before admission and never reaches the queue", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+
+  assert.equal(
+    scenario.handler.callbackRefusal({
+      updateIdentifier: 32,
+      messageIdentifier: questionMessageIdentifier,
+      sessionKey,
+      authorIdentifier: memberIdentifier,
+      callbackData: `merge:publish:${pullRequestNumber}`,
+    }),
+    mergeCallbackAnswers.unknownAction,
+  );
+  assert.equal(scenario.attempts.length, 0);
+});

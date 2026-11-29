@@ -2024,3 +2024,84 @@ test("stops both the polling and the execution loops on abort", async (t) => {
 
   assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
 });
+
+test("verifies callback actors, answers rejected clicks and durably deduplicates admitted clicks", async (t) => {
+  const { queue, directory } = context(t);
+  const base = instructionUpdate(41, 7, {
+    from: { id: botIdentifier, is_bot: true },
+  }).message;
+  const click = (updateIdentifier, authorIdentifier, message = base) => ({
+    update_id: updateIdentifier,
+    callback_query: {
+      id: `click-${updateIdentifier}`,
+      from: { id: authorIdentifier, is_bot: false },
+      message,
+      data: "publish",
+    },
+  });
+  const batches = [
+    [
+      click(40, 77),
+      click(41, 42),
+      click(42, 42, { ...base, from: { id: 998, is_bot: true } }),
+      click(43, 42, { ...base, chat: { id: -1009999999999 } }),
+      click(44, 42, {
+        ...base,
+        is_topic_message: false,
+        message_thread_id: undefined,
+      }),
+    ],
+    [click(41, 42)],
+  ];
+  const answers = [];
+  const membershipReads = [];
+  const telegram = {
+    getUpdates: async () => batches.shift(),
+    getChatMember: async ({ chatIdentifier, userIdentifier }) => {
+      membershipReads.push([chatIdentifier, userIdentifier]);
+      return { status: userIdentifier === 42 ? "member" : "left" };
+    },
+    answerCallbackQuery: async ({ callbackIdentifier, text }) =>
+      answers.push([callbackIdentifier, text]),
+  };
+  const options = {
+    groupIdentifier,
+    botUsername,
+    botIdentifier,
+    telegram,
+    runInstruction: async () => ({ outcome: "done" }),
+  };
+  const bridge = new AgentBridge({ ...options, queue });
+  assert.equal(await bridge.pollOnce(), 5);
+  const reopened = new AdmissionQueue(join(directory, "admission.sqlite"), {
+    maxPending: 10,
+  });
+  t.after(() => reopened.close());
+  const secondBridge = new AgentBridge({ ...options, queue: reopened });
+  assert.equal(await secondBridge.pollOnce(), 1);
+  const request = await secondBridge.executeNext();
+  assert.deepEqual(
+    [
+      request.updateIdentifier,
+      request.messageIdentifier,
+      request.sessionKey,
+      request.authorIdentifier,
+      request.callbackData,
+    ],
+    [41, base.message_id, `${groupIdentifier}:7`, 42, "publish"],
+  );
+  assert.equal(await secondBridge.executeNext(), null);
+  assert.deepEqual(membershipReads, [
+    [groupIdentifier, 77],
+    [groupIdentifier, 42],
+    [groupIdentifier, 42],
+  ]);
+  assert.deepEqual(answers, [
+    ["click-40", defaultBridgeMessages.callbackDenied],
+    ["click-41", undefined],
+    ["click-42", defaultBridgeMessages.callbackDenied],
+    ["click-43", defaultBridgeMessages.callbackDenied],
+    ["click-44", defaultBridgeMessages.callbackDenied],
+    ["click-41", undefined],
+  ]);
+});

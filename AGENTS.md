@@ -133,6 +133,10 @@ writing or reviewing `apps/web` code.
   private Telegram service is the only exception, within the verified controls
   of [ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
   Approval of an ADR does not activate permissions.
+- In the private group, the service accepts the explicit `/merge` command and
+  the two-button confirmation defined in
+  [ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
+  Free-form, quoted or forwarded text does not authorize a merge.
 - Changes may reach production only through a reviewed pull request merged into
   the protected default branch and the approved deployment pipeline. Local agent
   sessions never deploy the web.

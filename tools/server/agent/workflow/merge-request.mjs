@@ -1,13 +1,17 @@
-// Deterministic `/merge` on request (T8.4).
+// Deterministic merge on request (T8.4) and with two buttons.
 //
 // A verified person asks with the literal command `/merge`, `/merge <PR>` or
 // `/merge <PR> <SHA>` to merge the pull request and commit of the newest
-// confirmed and delivered preview notice of the topic. Prose is never a merge
-// and the model never sees the command. A green CI result is not delivery. The
-// service pins the request to that notice, verifies the person's membership
-// again, re-reads the pull request, its preview label and its required checks
-// and only then asks GitHub for a squash merge of exactly that commit, with its
-// own credential.
+// confirmed and delivered preview notice of the topic. The same person may press
+// «Publicar al web» on that notice: the service then asks its fixed question with
+// «Sí, publicar a producció» and «Cancel·lar», and only that person's click on
+// that question authorizes the same merge. A button carries one server action and
+// nothing else: the pull request and the commit always come from the records the
+// service wrote. Free text authorizes neither step, and the model never sees a
+// click. Prose is never a merge. A green CI result is not delivery. The service
+// pins the request to the notice, verifies the person's membership again, re-reads
+// the pull request, its preview label and its required checks and only then asks
+// GitHub for a squash merge of exactly that commit, with its own credential.
 //
 // The request is durable before the merge call. A result that is not known is
 // never repeated: the next request, or the next start, reads the pull request
@@ -29,6 +33,9 @@ import {
 } from "../repository/request-signal.mjs";
 import {
   changesNoInfrastructure,
+  mergeCallbackActions,
+  mergeCallbackAnswers,
+  mergeKeyboards,
   mergeReports,
   mergeSynchronizationRequestedAction,
   pullRequestReviewUrl,
@@ -42,8 +49,10 @@ const mergeCommandPattern =
 const mergeMethod = "squash";
 // The topic merges no symbolic link, submodule or executable file.
 const regularFileMode = "100644";
-export const mergeConfirmationOutcome = "merge_context";
-const quietConfirmation = { outcome: mergeConfirmationOutcome };
+// The outcome of an instruction that is a button click, never a merge of its own:
+// a click authorizes nothing by itself and never counts as newer work.
+export const mergeCallbackOutcome = "merge_context";
+const quietCallback = { outcome: mergeCallbackOutcome };
 // A question older than this authorizes nothing.
 export const mergeQuestionLifetimeMilliseconds = 24 * 60 * 60 * 1000;
 
@@ -51,31 +60,6 @@ function isExpiredQuestion(question) {
   const age = Date.now() - Date.parse(question.created_at);
   // An unreadable date has no age, so it counts as expired.
   return !(age < mergeQuestionLifetimeMilliseconds);
-}
-
-const confirmationPattern = /^si(?:\s*,\s*|\s+)(?:a\s+)?produccio$/u;
-
-function stripDiacritics(text) {
-  return text.normalize("NFD").replace(/[\u0300-\u036f]/gu, "");
-}
-
-export function mergeConfirmationIntent(text) {
-  const normalized = text.trim().toLowerCase();
-  const simplifiedConfirmation = stripDiacritics(
-    normalized.replace(/[.!]+$/u, "").trimEnd(),
-  ).replace(/\s+/gu, " ");
-  if (confirmationPattern.test(simplifiedConfirmation)) {
-    return "confirm";
-  }
-  if (
-    normalized
-      .replace(/[.!?]+$/u, "")
-      .trimEnd()
-      .replace(/\s+/gu, " ") === "la feina està validada"
-  ) {
-    return "validate";
-  }
-  return null;
 }
 
 const mergeableStates = {
@@ -99,6 +83,9 @@ const refusals = {
   newerWork: "newer_work",
   alreadyHandled: "already_handled",
   invalidQuestion: "invalid_question",
+  questionSendFailed: "question_send_failed",
+  staleNotice: "stale_notice",
+  checksPending: "checks_pending",
   alreadyInProgress: "already_in_progress",
   uncertainPending: "uncertain_pending",
   uncertainClosed: "uncertain_closed",
@@ -323,7 +310,9 @@ export function createMergeRequests({
 
   /**
    * Re-read the live state of the pinned commit. The pull request is returned
-   * with its refusal so the reply can use its review URL without a second read.
+   * with its refusal so the reply can use its review URL without a second read,
+   * and with the classification so a click can say whether the checks are still
+   * running or have ended another way.
    */
   async function readMergeState(target, signal) {
     const initial = await readPullRequest(target.pullRequestNumber, signal);
@@ -349,12 +338,16 @@ export function createMergeRequests({
     // A branch that would be synchronised is checked too: a change the topic
     // cannot merge never gets a synchronisation or a new preview.
     if (refusal !== null && refusal !== refusals.behind) {
-      return { pullRequest, refusal };
+      return { pullRequest, refusal, classification: live.classification };
     }
     if (!(await readTopicMergeable(target.commit, signal))) {
-      return { pullRequest, refusal: refusals.infrastructureChanges };
+      return {
+        pullRequest,
+        refusal: refusals.infrastructureChanges,
+        classification: live.classification,
+      };
     }
-    return { pullRequest, refusal };
+    return { pullRequest, refusal, classification: live.classification };
   }
 
   function readPullRequestOf(pullRequestNumber, signal) {
@@ -860,26 +853,78 @@ export function createMergeRequests({
     );
   }
 
-  async function offerQuestion(request, signal) {
-    const delivered = findDeliveredPreview(request.sessionKey) ?? undefined;
+  /**
+   * The private answer of a click the service does not admit, or undefined when
+   * the click may become an instruction. It runs before the queue, so an
+   * unusable button, another member or a question that already ended consumes
+   * nothing and never reaches the model. Every check is repeated when the click
+   * runs, because the state can change between admission and execution.
+   */
+  function callbackRefusal(callback) {
+    const { callbackData, sessionKey, messageIdentifier, authorIdentifier } =
+      callback;
+    if (callbackData === mergeCallbackActions.publish) {
+      const delivered = findDeliveredPreview(sessionKey) ?? undefined;
+      return delivered?.notice_message_identifier === messageIdentifier
+        ? undefined
+        : mergeCallbackAnswers.staleNotice;
+    }
     if (
-      delivered?.notice_message_identifier !== request.replyMessageIdentifier
+      callbackData !== mergeCallbackActions.confirm &&
+      callbackData !== mergeCallbackActions.cancel
     ) {
-      return quietConfirmation;
+      return mergeCallbackAnswers.unknownAction;
     }
-    const { target, answer } = resolveDelivered(request, {}, delivered);
-    if (answer || store.hasOpenRequest(target.pullRequestNumber)) {
-      return quietConfirmation;
+    const question = store.question({
+      sessionKey,
+      questionMessageIdentifier: messageIdentifier,
+    });
+    if (question === undefined) return mergeCallbackAnswers.invalidQuestion;
+    // Only the person who started the validation uses its buttons.
+    if (question.author_identifier !== authorIdentifier) {
+      return mergeCallbackAnswers.otherMember;
     }
+    if (question.consumed_at) return mergeCallbackAnswers.usedQuestion;
+    if (isExpiredQuestion(question))
+      return mergeCallbackAnswers.expiredQuestion;
+    return undefined;
+  }
+
+  /**
+   * Remove the buttons of a question that ended. Telegram can refuse the edit,
+   * and that never changes the result of the action the person already took.
+   */
+  async function clearKeyboard(sessionKey, messageIdentifier, signal) {
+    const { chatIdentifier } = parseSessionKey(sessionKey);
+    try {
+      await telegram.editMessageReplyMarkup({
+        chatIdentifier,
+        messageIdentifier,
+        replyMarkup: mergeKeyboards.removed,
+        signal,
+      });
+    } catch (error) {
+      logger(
+        "merge_keyboard_clear_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+    }
+  }
+
+  /**
+   * Send the fixed question of a pinned preview and store it only after Telegram
+   * confirmed the message: a failed or unknown send leaves no valid question. The
+   * question carries the two buttons of the closed decision.
+   */
+  async function askQuestion(request, delivered, target, { signal } = {}) {
     const key = {
       sessionKey: request.sessionKey,
       noticeMessageIdentifier: delivered.notice_message_identifier,
       authorIdentifier: request.authorIdentifier,
     };
-    // Each validation asks again: the unanswered question it replaces, expired
-    // or not, stops being valid.
+    // Each click asks again: the unanswered question it replaces, expired or
+    // not, stops being valid.
     store.retireQuestion(key);
-
     const pin = {
       ...target,
       publicationUpdateIdentifier: delivered.update_identifier,
@@ -889,112 +934,170 @@ export function createMergeRequests({
       isPinnedDelivery(findDeliveredPreview(request.sessionKey), pin) &&
       !hasNewerWork(request) &&
       !store.hasOpenRequest(target.pullRequestNumber);
-    try {
-      const live = await readMergeState(target, signal);
-      if (!stillCurrent()) return quietConfirmation;
-      if (live.refusal === refusals.behind) {
-        const synchronized = await synchronize(
-          request,
-          target,
-          live.pullRequest,
-          signal,
-        );
-        return synchronized.outcome === turnOutcomes.uncertain
-          ? synchronized
-          : { ...synchronized, outcome: mergeConfirmationOutcome };
-      }
-      if (live.refusal === refusals.infrastructureChanges) {
-        // The person learns why no question follows their validation.
-        return {
-          ...refuse(
-            request,
-            live.refusal,
-            refusalTexts[live.refusal](target),
-            target,
-          ),
-          outcome: mergeConfirmationOutcome,
-        };
-      }
-      if (live.refusal !== null) return quietConfirmation;
-      const { chatIdentifier, threadIdentifier } = parseSessionKey(
-        request.sessionKey,
-      );
-      const sent = await telegram.sendMessage({
-        chatIdentifier,
-        messageThreadIdentifier: threadIdentifier,
-        text: mergeReports.question,
-        signal: requestSignal(signal, requestTimeoutMilliseconds),
+    const { chatIdentifier, threadIdentifier } = parseSessionKey(
+      request.sessionKey,
+    );
+    const sent = await telegram.sendMessage({
+      chatIdentifier,
+      messageThreadIdentifier: threadIdentifier,
+      text: mergeReports.question,
+      replyMarkup: mergeKeyboards.question,
+      signal: requestSignal(signal, requestTimeoutMilliseconds),
+    });
+    if (isNoticeMessageIdentifier(sent?.message_id) && stillCurrent()) {
+      const saved = store.saveQuestion({
+        ...key,
+        questionMessageIdentifier: sent.message_id,
+        publicationUpdateIdentifier: delivered.update_identifier,
+        validationUpdateIdentifier: request.updateIdentifier,
+        pullRequestNumber: target.pullRequestNumber,
+        commitSha: target.commit,
       });
-      if (isNoticeMessageIdentifier(sent?.message_id) && stillCurrent()) {
-        const saved = store.saveQuestion({
-          ...key,
-          questionMessageIdentifier: sent.message_id,
-          publicationUpdateIdentifier: delivered.update_identifier,
-          validationUpdateIdentifier: request.updateIdentifier,
-          pullRequestNumber: target.pullRequestNumber,
-          commitSha: target.commit,
-        });
-        if (saved) {
-          traceRequest(
-            request,
-            "merge_question_asked",
-            `#${target.pullRequestNumber} ${target.commit}`,
-          );
-        }
+      if (saved) {
+        traceRequest(
+          request,
+          "merge_question_asked",
+          `#${target.pullRequestNumber} ${target.commit}`,
+        );
       }
+    }
+    return quietCallback;
+  }
+
+  /**
+   * «Publicar al web» on the current notice: the only path to the question. The
+   * click authorizes nothing by itself, and every value comes from the records
+   * the service wrote.
+   */
+  async function publishFromNotice(request, signal) {
+    const delivered = findDeliveredPreview(request.sessionKey) ?? undefined;
+    if (delivered?.notice_message_identifier !== request.messageIdentifier) {
+      return refuse(request, refusals.staleNotice, mergeReports.staleNotice);
+    }
+    const denied = await membershipRefusal(request, signal);
+    if (denied !== null) return denied;
+    // The topic-wide work guard includes this publication's unreported CI.
+    // Give the specific retry message without letting this click do any work.
+    if (delivered.ci_state === "pending") {
+      return refuse(
+        request,
+        refusals.checksPending,
+        mergeReports.checksPending,
+      );
+    }
+    const { target, answer } = resolveDelivered(request, {}, delivered);
+    if (answer) return answer;
+    if (store.hasOpenRequest(target.pullRequestNumber)) {
+      return refuse(
+        request,
+        refusals.alreadyInProgress,
+        mergeReports.alreadyInProgress(target),
+        target,
+      );
+    }
+    let live;
+    try {
+      live = await readMergeState(target, signal);
     } catch (error) {
       signal?.throwIfAborted();
       logger(
         "merge_question_failed",
         error instanceof Error ? error.name : "unknown",
       );
+      return refuse(
+        request,
+        refusals.unreadable,
+        mergeReports.unreadable(target),
+        target,
+      );
     }
-    return quietConfirmation;
+    if (live.refusal === refusals.alreadyMerged) {
+      return alreadyMergedAnswer(request, target, live.pullRequest);
+    }
+    if (live.refusal === refusals.behind) {
+      return synchronize(request, target, live.pullRequest, signal);
+    }
+    if (live.refusal === refusals.checksNotGreen) {
+      // A check that is still running asks the person to press again. One that
+      // ended another way is a refusal.
+      const pending = live.classification?.state === "pending";
+      return refuse(
+        request,
+        pending ? refusals.checksPending : refusals.checksNotGreen,
+        pending
+          ? mergeReports.checksPending
+          : refusalTexts[refusals.checksNotGreen](target),
+        target,
+      );
+    }
+    if (live.refusal !== null) {
+      return refuse(
+        request,
+        live.refusal,
+        refusalTexts[live.refusal](target),
+        target,
+      );
+    }
+    try {
+      return await askQuestion(request, delivered, target, { signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger(
+        "merge_question_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+      return refuse(
+        request,
+        refusals.questionSendFailed,
+        mergeReports.questionSendFailed,
+        target,
+      );
+    }
   }
 
-  async function handleConfirmation(request, intent, { signal } = {}) {
-    if (
-      !isNoticeMessageIdentifier(request.replyMessageIdentifier) ||
-      intent === null ||
-      intent !== mergeConfirmationIntent(request.instruction)
-    ) {
-      return quietConfirmation;
-    }
-    if (intent === "validate") {
-      if ((await membershipRefusal(request, signal)) !== null)
-        return quietConfirmation;
-      return offerQuestion(request, signal);
-    }
+  /**
+   * «Sí, publicar a producció» on a stored question: the only click that
+   * authorizes a merge. A question that cannot merge any more is answered here,
+   * so a click never reaches a model turn.
+   */
+  async function confirmQuestion(request, signal) {
     const key = {
       sessionKey: request.sessionKey,
-      questionMessageIdentifier: request.replyMessageIdentifier,
+      questionMessageIdentifier: request.messageIdentifier,
       authorIdentifier: request.authorIdentifier,
     };
     const question = store.question(key);
-    // A confirmation that can no longer merge is still answered here, so it
-    // never reaches a model turn.
-    const answerWithoutMerge = (reason, text) => ({
-      ...refuse(request, reason, text),
-      outcome: mergeConfirmationOutcome,
-    });
-    if (question && question.author_identifier !== request.authorIdentifier) {
-      return quietConfirmation;
-    }
+    const answerWithoutMerge = (reason, text) => refuse(request, reason, text);
     const answerAlreadyHandled = () =>
       answerWithoutMerge(refusals.alreadyHandled, mergeReports.alreadyHandled);
-    if (question?.consumed_at) return answerAlreadyHandled();
-    if (!question || isExpiredQuestion(question)) {
+    if (question === undefined) {
+      return answerWithoutMerge(
+        refusals.invalidQuestion,
+        mergeReports.invalidQuestion,
+      );
+    }
+    // The question belongs to the person who asked it: another member's click
+    // leaves it usable and is answered privately.
+    if (question.author_identifier !== request.authorIdentifier) {
+      return quietCallback;
+    }
+    if (question.consumed_at) return answerAlreadyHandled();
+    if (isExpiredQuestion(question)) {
       return answerWithoutMerge(
         refusals.invalidQuestion,
         mergeReports.invalidQuestion,
       );
     }
     const denied = await membershipRefusal(request, signal);
-    if (denied !== null)
-      return { ...denied, outcome: mergeConfirmationOutcome };
+    if (denied !== null) return denied;
     if (!store.consumeQuestion(key)) return answerAlreadyHandled();
 
     const target = rowTarget(question);
+    await clearKeyboard(
+      request.sessionKey,
+      key.questionMessageIdentifier,
+      signal,
+    );
     const delivered = findDeliveredPreview(request.sessionKey);
     const pin = {
       ...target,
@@ -1009,15 +1112,12 @@ export function createMergeRequests({
         updateIdentifier: request.updateIdentifier,
       })
     ) {
-      return {
-        ...refuse(
-          request,
-          refusals.newerWork,
-          mergeReports.staleQuestion,
-          target,
-        ),
-        outcome: mergeConfirmationOutcome,
-      };
+      return refuse(
+        request,
+        refusals.newerWork,
+        mergeReports.staleQuestion,
+        target,
+      );
     }
     if (store.hasOpenRequest(target.pullRequestNumber)) {
       const settled = await settleUncertain(
@@ -1026,43 +1126,75 @@ export function createMergeRequests({
         {},
         { signal },
       );
-      return {
-        ...(settled?.answer ??
-          refuse(
-            request,
-            refusals.alreadyInProgress,
-            mergeReports.alreadyInProgress(target),
-            target,
-          )),
-        outcome: mergeConfirmationOutcome,
-      };
+      return (
+        settled?.answer ??
+        refuse(
+          request,
+          refusals.alreadyInProgress,
+          mergeReports.alreadyInProgress(target),
+          target,
+        )
+      );
     }
     traceRequest(
       request,
       "merge_confirmation_used",
       `#${target.pullRequestNumber} ${target.commit} ${mergeMethod}`,
     );
-    const result = await mergeDelivered(request, target, delivered, signal);
-    return result.outcome === turnOutcomes.uncertain
-      ? result
-      : { ...result, outcome: mergeConfirmationOutcome };
+    return mergeDelivered(request, target, delivered, signal);
   }
 
-  function contextualIntent(request, text = request.instruction) {
-    if (!isNoticeMessageIdentifier(request.replyMessageIdentifier)) return null;
-    const intent = mergeConfirmationIntent(text);
-    if (intent === "validate") {
-      const delivered = findDeliveredPreview(request.sessionKey);
-      return delivered?.notice_message_identifier ===
-        request.replyMessageIdentifier
-        ? intent
-        : null;
+  /** «Cancel·lar» on a stored question: it ends the question and merges nothing. */
+  async function cancelQuestion(request, signal) {
+    const key = {
+      sessionKey: request.sessionKey,
+      questionMessageIdentifier: request.messageIdentifier,
+      authorIdentifier: request.authorIdentifier,
+    };
+    const question = store.question(key);
+    if (
+      question === undefined ||
+      question.author_identifier !== request.authorIdentifier ||
+      isExpiredQuestion(question)
+    ) {
+      return quietCallback;
     }
-    // Any direct reply to the bot with the confirmation is handled here, with
-    // or without a stored question.
-    return intent;
+    if (!store.consumeQuestion(key)) return quietCallback;
+    await clearKeyboard(
+      request.sessionKey,
+      key.questionMessageIdentifier,
+      signal,
+    );
+    traceRequest(
+      request,
+      "merge_cancelled",
+      `#${question.pull_request_number} ${question.commit_sha}`,
+    );
+    return { outcome: turnOutcomes.answered, report: mergeReports.cancelled };
   }
 
+  /**
+   * The instruction runner calls this for a button click, before it considers a
+   * model turn. The data selects one server action; an unknown one is answered
+   * here and never becomes work.
+   */
+  async function handleCallback(request, { signal } = {}) {
+    const answered = (result) =>
+      result.outcome === turnOutcomes.uncertain
+        ? result
+        : { ...result, outcome: mergeCallbackOutcome };
+    switch (request.callbackData) {
+      case mergeCallbackActions.publish:
+        return answered(await publishFromNotice(request, signal));
+      case mergeCallbackActions.confirm:
+        return answered(await confirmQuestion(request, signal));
+      case mergeCallbackActions.cancel:
+        return answered(await cancelQuestion(request, signal));
+      default:
+        traceRequest(request, "merge_callback_refused", "unknown_action");
+        return quietCallback;
+    }
+  }
   /**
    * Tell the topic an unknown result it must decide on. A failed send is retried
    * on the next start, so the note carries the identity of the effect: the
@@ -1142,5 +1274,10 @@ export function createMergeRequests({
     }
   }
 
-  return { handle, handleConfirmation, contextualIntent, reconcileUncertain };
+  return {
+    handle,
+    handleCallback,
+    callbackRefusal,
+    reconcileUncertain,
+  };
 }
