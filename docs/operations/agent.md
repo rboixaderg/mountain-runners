@@ -389,7 +389,51 @@ defecte.
 
 #### Reconstruir la imatge del sandbox
 
-Cal fer-ho quan l'ordre refusa pel pas 4. Atura el servei: `podman rmi` falla
+Cal reconstruir la imatge quan l'actualitzador detecta canvis als fitxers del
+pas 4. Al VPS actual, fes el build fora del volum de treball: el build local al
+volum d'11 GiB pot quedar-se sense espai encara que hi càpiga la imatge acabada.
+
+##### Construir fora del VPS i importar la imatge
+
+1. En un entorn Docker amb prou espai, extreu amb `git archive` el commit revisat
+   de `main`. Construeix des de l'arrel d'aquest arxiu, amb el `Containerfile`
+   del mateix commit. Substitueix `COMMIT_CURT` pel SHA curt del commit i usa
+   l'arquitectura del VPS (`linux/amd64` al VPS actual):
+
+   ```sh
+   image=localhost/mountain-agent:COMMIT_CURT
+   docker buildx build --platform linux/amd64 --load \
+     -f tools/server/agent/sandbox/Containerfile -t "$image" .
+   docker image inspect "$image" --format '{{.Os}}/{{.Architecture}} {{.Id}}'
+   docker image save -o sandbox.tar "$image"
+   ```
+
+2. Calcula el SHA-256 de `sandbox.tar`. Transfereix-lo a un directori temporal
+   privat del disc arrel del VPS, fora del volum de l'agent. Verifica-hi el
+   mateix SHA-256 abans d'importar-lo. Comprova que l'arrel té marge per al tar
+   i els temporals de càrrega, i que el volum de treball pot allotjar les dues
+   imatges. Si no hi ha marge, no aturis el servei ni retiris la imatge activa.
+3. Sense aturar el servei, importa l'arxiu al magatzem rootless de
+   `mountain-agent`. Usa la funció `pm` de l'apartat següent amb `TMPDIR=/var/tmp`
+   dins de la unitat transitòria, perquè els temporals no omplin el volum de
+   treball. Amb el tar obert per `root`, passa'l per l'entrada estàndard:
+
+   ```sh
+   pm load < "$ARXIU"
+   pm image inspect "$IMATGE_NOVA" --format '{{.Os}}/{{.Architecture}} {{.Id}}'
+   pm run --rm --pull=never --network=none --read-only "$IMATGE_NOVA" node --version
+   ```
+
+4. Compara l'arquitectura i l'ID amb els del builder i la versió de Node amb
+   `.node-version`. Conserva la imatge anterior i la còpia privada de
+   configuració per poder revertir. Fixa l'ID nou a
+   `MOUNTAIN_AGENT_SANDBOX_IMAGE` i executa l'actualitzador amb `--image-rebuilt`.
+   No reiniciïs el servei entre el canvi de configuració i l'actualització.
+   Esborra el tar temporal quan hagis verificat la importació.
+
+##### Construir al VPS amb espai suficient
+
+Atura el servei: `podman rmi` falla
 mentre un contenidor la fa servir i un torn nou pot començar entre la comprovació
 de l'ordre i la reconstrucció. La imatge es construeix com `mountain-agent`, dins
 del cgroup de la unitat transitòria, amb el seu magatzem local de Podman i els

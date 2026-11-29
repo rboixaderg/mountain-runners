@@ -49,6 +49,16 @@ terminador TLS i servidor de la release activa. L'accés SSH és només amb clau
 Hetzner només ha d'obrir 22, 80 i 443. La web estàtica i la futura API de xat
 es mantenen com a unitats de desplegament separades.
 
+Per trobar el destí SSH, consulta `DEPLOY_HOST` a l'entorn `production` de
+GitHub. Amb `gh` autenticat i permisos per llegir la variable:
+
+```sh
+gh variable get DEPLOY_HOST --env production --repo rboixaderg/mountain-runners
+```
+
+No copiïs el valor al repositori públic. Per a l'accés administratiu, fes servir
+la identitat de manteniment i verifica la clau del servidor abans de connectar.
+
 ### Identitats
 
 | Identitat           | Rol                                                                                                                              |
