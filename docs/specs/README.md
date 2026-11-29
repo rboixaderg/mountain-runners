@@ -97,6 +97,10 @@ no amplia silenciosament una tasca activa.
     `<spec>` és el nom del fitxer sense `.md` o el prefix curt declarat a la
     mateixa especificació. Quan l'especificació agrupa tasques en una sola PR,
     l'abast n'indica el rang, com `t1-t5`.
+    Per exemple, per a la tasca existent `MS-01` de
+    [`member-services.md`](member-services.md), el número de tasca és `t1` al
+    títol: `feat(member-services-t1): afegeix els entrenaments funcionals`.
+    L'identificador `MS-01` es manté a l'especificació.
   - Creació o edició només d'una especificació: `docs(specs-phase-N): resum breu`
     o `docs(specs-<spec>): resum breu`.
   - Canvis que [no requereixen especificació](#quan-cal-especificació):

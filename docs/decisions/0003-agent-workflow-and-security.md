@@ -21,6 +21,9 @@ separació permet actualitzar la planificació o afegir tasques a `main` sense
 barrejar-les amb una implementació en curs i no modifica els controls de revisió
 ni de protecció de branca.
 
+La regla sobre l'ús del worktree principal queda substituïda per
+[l'esmena del 26 de novembre de 2026](#esmena-26-de-novembre-de-2026-worktree-dedicat-per-a-qualsevol-canvi-versionat).
+
 ## Esmena (T8.2, 9 de novembre de 2026): excepció acotada del servei privat
 
 Registre de l'esmena original. Per aplicar avui l'excepció del servei privat,
