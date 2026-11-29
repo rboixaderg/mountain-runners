@@ -64,7 +64,11 @@ en un worktree dedicat amb una branca de vida curta creada des de l'últim
 5. Obre una pull request amb un títol alineat amb l'abast, una descripció clara,
    evidència de validació i qualsevol impacte operatiu.
 6. La PR només es fusiona després de la revisió i de superar les comprovacions
-   obligatòries. Segueix les [regles de merge d'AGENTS.md](AGENTS.md#git-and-review).
+   obligatòries. Segueix les [regles de merge d'AGENTS.md](AGENTS.md#git-and-review)
+   i els controls de l'[ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
+   El text lliure no autoritza cap fusió. Vegeu les vies autoritzades, incloses
+   `/merge` i la confirmació amb botons, a
+   [l'ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
 7. Elimina el worktree i la branca de vida curta quan el canvi estigui fusionat.
 
 Els canvis directes al servidor de producció i els push directes a la branca

@@ -1052,7 +1052,7 @@ de la persona mantenidora consta a l'especificació.
      secrets `PREVIEW_*`, l'entorn `previews` i el DNS wildcard de
      `*.preview.mountainrunners.cat`. Amb el servei real aturat, executa les
      proves de [comandes de merge](../../tools/server/agent/workflow/merge-request.test.mjs)
-     i [confirmacions](../../tools/server/agent/workflow/merge-confirmation.test.mjs)
+     i [botons de confirmació](../../tools/server/agent/workflow/merge-confirmation.test.mjs)
      amb GitHub i Telegram simulats. Els casos de refús no es proven al grup real.
    - Esperat: cada permís és el documentat i la llista de comprovacions
      coincideix amb la protecció. GitHub exigeix la branca al dia també al
@@ -1093,7 +1093,9 @@ de la persona mantenidora consta a l'especificació.
    - Esperat: per a cada push del servei, el tema rep només l'URL
      `https://pr-<n>.preview.mountainrunners.cat` que el publicador de la fase 6
      confirma per al cap actual, sense esperar el verd ni cap comentari
-     `/preview`; sense l'etiqueta o amb `preview-revoked`, cap adreça.
+     `/preview`; sense l'etiqueta o amb `preview-revoked`, cap adreça. L'avís de
+     la preview confirmada porta el botó «Publicar al web»; els altres no en
+     porten cap.
    - Si falla: no escriguis `/preview` a mà; comprova l'etiqueta, els secrets
      `PREVIEW_*`, el DNS i l'estat de la preview, i atura el servei mentre no es
      confirmi.
@@ -1101,12 +1103,15 @@ de la persona mantenidora consta a l'especificació.
    - Fer: revisa l'evidència dels casos de merge simulats del pas 1. No enviïs
      cap ordre de prova que pugui fusionar al grup real. Només amb l'aprovació
      explícita de la persona mantenidora en aquell moment, fes un sol merge
-     real d'un canvi sintètic inofensiu amb `/merge` o `/merge <PR>`.
+     real d'un canvi sintètic inofensiu: prem «Publicar al web» a l'últim avís de
+     la preview i després «Sí, publicar a producció». També pots demanar la fusió amb
+     `/merge`, `/merge <PR>` o `/merge <PR> <SHA>`.
    - Esperat: el merge real fusiona exactament el SHA de l'avís de preview amb
      squash. La resposta nomena la proposta fusionada i acaba amb l'enllaç de
-     revisió amb el SHA curt.
-   - Si falla: atura el servei i no tornis a escriure `/merge` ni a respondre
-     «Sí, a producció» a cap pregunta. Segueix la
+     revisió amb el SHA curt. Els botons de la pregunta desapareixen i el tema no
+     rep cap segon missatge.
+   - Si falla: atura el servei i no tornis a escriure `/merge` ni a prémer cap
+     botó de confirmació. Segueix la
      [reconciliació de resultats desconeguts](#reconciliació-de-resultats-desconeguts).
 6. **Adjunts.**
    - Fer: en una implementació, adjunta una foto comprimida de Telegram, un JPEG

@@ -29,7 +29,7 @@ workflow/run-instruction.mjs ── policy/development.mjs (prompts, textos, nom
    ▼
 GitHub ◀── workflow/ci-watch.mjs (seguiment de la CI del SHA publicat)
    ▲   ◀── workflow/preview-request.mjs (adreça de la preview confirmada)
-   └────── workflow/merge-request.mjs (/merge o «Sí, a producció»)
+   └────── workflow/merge-request.mjs (/merge i els botons de confirmació)
                      │
                      ▼
               state/agent.sqlite (estat durador) · avisos al mateix tema
@@ -43,14 +43,25 @@ amb Pi, Podman i GitHub.
 
 1. El pont comprova el grup, el tema, l'autor i la pertinença abans d'admetre
    la instrucció. La desa abans d'avançar l'offset de Telegram. Només hi ha una
-   execució global.
+   execució global, però el pont continua llegint i admetent missatges mentre
+   un torn s'executa: cada missatge nou rep l'avís de recepció de seguida i
+   espera a la cua.
 2. El servei no classifica les peticions ordinàries: obre un torn de Pi amb
    escriptura al worktree del tema. El servei comprova amb regles deterministes
    l'autorització del [merge](#merge) i de l'enviament d'una [cerca](#cerca-web).
+   Un clic d'un botó no obre cap torn: el servei resol l'acció i respon, i el
+   text lliure no autoritza cap merge.
 3. Si hi ha canvis o commits pendents, el servei en fa un commit, sincronitza la
-   branca amb `main` i executa `pnpm check` al sandbox (`pnpm check:local` si
-   s'aplica l'[ADR 0012](../../../docs/decisions/0012-local-fast-checks.md)).
-   Una fallada conserva la feina per al torn següent.
+   branca amb `main` i executa al sandbox l'ordre que tria
+   `checkCommandForPaths` (`policy/development.mjs`). Executa
+   `pnpm check:local` quan tots els fitxers canviats són sota
+   `apps/web/{src,messages,public}` o són Markdown sota `docs/`, excepte
+   `docs/operations/previews.md`, que llegeix una prova de servidor. Qualsevol
+   altre fitxer exigeix `pnpm check`. Una fallada conserva la feina per al torn
+   següent. El prompt demana a Pi que no executi aquests gates. En un canvi
+   només de contingut YAML o Markdown, Pi formata els fitxers tocats amb
+   `prettier --write`, executa com a màxim el test unitari focalitzat i fa
+   `pnpm build` només si afegeix o canvia una imatge editorial.
 4. El publicador escaneja credencials, fa push i obre o reutilitza la PR. El tema
    queda vinculat a la branca i la PR (`topic_jobs`).
 5. El servei desa el registre de la publicació (`publications`) abans de
@@ -109,7 +120,15 @@ l'arrencada i la reconciliació les importen una vegada
   contenidor Podman sense root, `--network=none`, `--read-only`,
   `--cap-drop=ALL`, `--security-opt=no-new-privileges`, amb límits de CPU, memòria
   i processos. Les ordres del model munten el worktree a `/work`; les
-  comprovacions també reben un inventari de camins de només lectura. Cap
+  comprovacions també reben un inventari de camins de només lectura. Abans del
+  model i de les comprovacions, el sandbox executa `pnpm install --offline` des
+  del magatzem de la imatge només si el digest de la versió de pnpm, de
+  `pnpm-lock.yaml`, de `pnpm-workspace.yaml` i de tots els `package.json` no
+  coincideix amb la marca `node_modules/.mountain-agent-install-digest`. La
+  marca és dins de `node_modules/`, que Git ignora, i el servei l'escriu només
+  després d'una instal·lació correcta. La marca evita instal·lacions repetides,
+  però no és una frontera de confiança: el model pot escriure `node_modules` al
+  mateix worktree, com abans. Cap
   contenidor rep credencials ni metadades Git (`sandbox/arguments.mjs`). Amb
   `--pull=never`, la imatge fixada ha de ser al magatzem local.
 - **Eines del model.** L'adaptador habilita `sandbox_bash` i `view_attachment`,
@@ -146,7 +165,8 @@ confirma l'adreça amb un comentari de `github-actions[bot]` per al SHA exacte.
 acaba com a `confirmed`, `timed_out` (25 minuts,
 `previewConfirmationTimeoutMilliseconds`) o `failed`. Una PR sense l'etiqueta,
 amb `preview-revoked`, tancada o amb un cap més nou acaba sense cap avís
-d'adreça. L'avís s'envia abans de tancar el seguiment.
+d'adreça. L'avís s'envia abans de tancar el seguiment. Només l'avís de la
+preview confirmada porta el botó «Publicar al web» del [merge](#merge).
 
 ## CI
 
@@ -162,15 +182,42 @@ autoritza el merge.
 
 ## Merge
 
-[`workflow/merge-request.mjs`](workflow/merge-request.mjs) interpreta `/merge` i
-la confirmació «Sí, a producció» i comprova l'autorització sense el model.
+[`workflow/merge-request.mjs`](workflow/merge-request.mjs) reconeix `/merge` i
+els dos botons de la confirmació, i comprova l'autorització sense el model.
 Revalida el membre, la preview lliurada i l'estat de la PR a GitHub. Si el tema
 té feina més nova que l'avís, no fusiona. Les autoritzacions i les exclusions són a
 l'[ADR 0013](../../../docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
-En la via de dues respostes, la primera ha d'anar a l'avís lliurat de la preview
-de l'última publicació i la segona a la pregunta exacta del servei, des del
-mateix tema i per la mateixa persona. La pregunta fixa la PR i el SHA, caduca
-a les 24 hores i es consumeix un sol cop.
+
+L'avís de la preview confirmada porta el botó «Publicar al web». Les dades del
+botó només trien una acció del servei (`mergeCallbackActions` a
+[`policy/development.mjs`](policy/development.mjs)): no porten mai la PR ni el
+SHA, que surten de `publications` i `merge_questions`. En prémer'l, el servei
+comprova que l'avís sigui el vigent de l'última publicació i llegeix l'estat de
+la PR. Si les comprovacions encara s'estan acabant, ho diu i demana tornar a
+prémer el botó d'aquí uns minuts. Si hi ha una versió més nova, una branca
+endarrerida o un bloqueig d'infraestructura, respon amb l'avís aplicable i no
+pregunta res.
+
+Quan tot es compleix, el servei envia la pregunta fixa amb «Sí, publicar a
+producció» i «Cancel·lar», i la desa a `merge_questions` lligada a la persona, el
+tema, l'avís, la pregunta, la PR i el SHA. Només la persona que ha iniciat la
+validació usa els botons: un altre membre rep una resposta privada
+(`answerCallbackQuery`) i la pregunta continua vigent. La pregunta caduca a les
+24 hores i es consumeix un sol cop; en confirmar, el servei torna a comprovar la
+pertinença, que no hi hagi feina més nova ni cap merge obert i la resta de
+controls, i retira els botons. Si retirar el teclat falla, el resultat no canvia.
+Si Telegram retorna un error en enviar la pregunta, el servei no desa cap
+confirmació vàlida. Registra la fallada al rastre i intenta avisar que cal tornar a prémer
+«Publicar al web».
+
+El text lliure no autoritza el merge: «La feina està validada» i «Sí, a producció»
+són conversa ordinària del tema, i un missatge que és un clic no arriba mai al
+model ([`workflow/run-instruction.mjs`](workflow/run-instruction.mjs)). Un clic no
+compta com a feina del tema. Si la cua és plena i rebutja el clic, es pot tornar
+a confirmar la mateixa pregunta quan hi hagi lloc i encara sigui vigent. El pont
+només admet el clic d'un membre verificat sobre un missatge del bot del mateix
+tema i respon sempre a Telegram; el contracte és al
+[pont de Telegram](../../../packages/telegram-pi-bridge/README.md#pont-de-telegram).
 
 Si la branca va endarrerida, el servei integra `main` i valida i publica el canvi
 a la mateixa PR. Pot obrir un torn de Pi per resoldre un conflicte. El servei no

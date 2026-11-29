@@ -7,6 +7,7 @@ import { PublicationStore } from "../repository/publication-store.mjs";
 import { SessionNoteStore } from "../repository/session-note-store.mjs";
 import {
   failedMaintainerNotice,
+  mergeKeyboards,
   previewConfirmationTimeoutMilliseconds,
   previewReports,
 } from "../policy/development.mjs";
@@ -178,6 +179,13 @@ test("confirms through the publisher comment and reports the confirmed address",
     /Enllaç per a revisió: https:\/\/github\.com\/rboixaderg\/mountain-runners\/pull\/200/u,
   );
   assert.doesNotMatch(sent[0].text, /commit/u);
+  // The notice carries the only button that asks for the merge. Its data is one
+  // server action, never the pull request or the commit.
+  assert.deepEqual(sent[0].replyMarkup, mergeKeyboards.notice);
+  assert.deepEqual(
+    sent[0].replyMarkup.inline_keyboard.flat().map((button) => button.text),
+    ["Publicar al web"],
+  );
   // Every comment is read: the label starts the build when the head is pushed,
   // so the publisher can confirm it before the request began.
   assert.deepEqual(github.listings, [200, 200]);

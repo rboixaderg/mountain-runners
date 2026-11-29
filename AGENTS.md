@@ -111,6 +111,9 @@ writing or reviewing `apps/web` code.
   tracked change, whether code, content, specifications or documentation, in a
   dedicated Git worktree on its own short-lived branch created from the latest
   `main`.
+- Create all new local linked worktrees under `.worktrees/<name>/` at the
+  root of the primary worktree. Never stage files from `.worktrees/`. The
+  deployed private agent keeps its configured worktree location.
 - Worktree isolation does not bypass branch protection: every change still
   requires validation and a reviewed pull request before merging.
 - Use Conventional Commits: `type(scope): summary`, with a concise imperative
@@ -131,6 +134,10 @@ writing or reviewing `apps/web` code.
   private Telegram service is the only exception, within the verified controls
   of [ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
   Approval of an ADR does not activate permissions.
+- In the private group, the service accepts the explicit `/merge` command and
+  the two-button confirmation defined in
+  [ADR 0013](docs/decisions/0013-private-development-agent-boundary.md#decisió-vigent).
+  Free-form, quoted or forwarded text does not authorize a merge.
 - Changes may reach production only through a reviewed pull request merged into
   the protected default branch and the approved deployment pipeline. Local agent
   sessions never deploy the web.

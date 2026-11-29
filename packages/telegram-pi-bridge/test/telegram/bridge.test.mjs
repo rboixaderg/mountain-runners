@@ -1925,3 +1925,183 @@ test("does not deadlock behind a newer album when a deferred admission fails", a
   assert.equal(queue.status(13), "pending");
   assert.equal(queue.readOffset(), 14);
 });
+
+test("acknowledges and queues new messages while an instruction is still running", async (t) => {
+  const { queue } = context(t);
+  const telegram = telegramStub({
+    batches: [
+      [instructionUpdate(10, 7)],
+      [instructionUpdate(11, 7), instructionUpdate(12, 8)],
+    ],
+  });
+  const pollForUpdates = telegram.getUpdates.bind(telegram);
+  telegram.getUpdates = async (options) => {
+    await new Promise((resolve) => setImmediate(resolve));
+    return pollForUpdates(options);
+  };
+  const controller = new AbortController();
+  const executed = [];
+  let running = 0;
+  let maximumRunning = 0;
+  let releaseFirst;
+  const firstReleased = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const bridge = bridgeFor({
+    queue,
+    telegram,
+    async runInstruction(request) {
+      running += 1;
+      maximumRunning = Math.max(maximumRunning, running);
+      executed.push(request);
+      if (request.updateIdentifier === 10) {
+        await firstReleased;
+      }
+      running -= 1;
+      if (executed.length === 3) {
+        controller.abort();
+      }
+      return { outcome: "answered", report: `fet ${request.updateIdentifier}` };
+    },
+  });
+
+  const service = bridge.run({ signal: controller.signal });
+  const acknowledgements = () =>
+    telegram.sent.filter((message) =>
+      message.text.startsWith("Instruction received."),
+    );
+  for (
+    let waited = 0;
+    waited < 200 && acknowledgements().length < 3;
+    waited += 1
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  // The first instruction is still running, yet the later messages were
+  // admitted and acknowledged.
+  assert.equal(acknowledgements().length, 3);
+  assert.equal(queue.status(10), "running");
+  assert.equal(queue.status(11), "pending");
+  assert.equal(queue.status(12), "pending");
+  const firstTopic = executed[0].sessionKey;
+  assert.equal(queue.hasOtherInstructions(firstTopic, 10), true);
+  assert.equal(queue.hasUnsettledInstructions(firstTopic, 10), true);
+  assert.equal(queue.hasOtherInstructions(firstTopic, 11), true);
+  assert.equal(queue.isBlocked(), true);
+  assert.equal(queue.next(), null);
+
+  releaseFirst();
+  await service;
+
+  assert.deepEqual(
+    executed.map((request) => request.updateIdentifier),
+    [10, 11, 12],
+  );
+  assert.equal(maximumRunning, 1);
+  assert.equal(queue.hasOtherInstructions(firstTopic, 10), false);
+  assert.deepEqual(telegram.sent.map((message) => message.text).slice(-3), [
+    "fet 10",
+    "fet 11",
+    "fet 12",
+  ]);
+});
+
+test("stops both the polling and the execution loops on abort", async (t) => {
+  const { queue } = context(t);
+  const telegram = telegramStub({ batches: [] });
+  telegram.getUpdates = ({ signal }) =>
+    new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve([]), { once: true });
+    });
+  const controller = new AbortController();
+  const bridge = bridgeFor({ queue, telegram });
+
+  const service = bridge.run({ signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  controller.abort();
+  await service;
+
+  assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
+
+test("verifies callback actors, answers rejected clicks and durably deduplicates admitted clicks", async (t) => {
+  const { queue, directory } = context(t);
+  const base = instructionUpdate(41, 7, {
+    from: { id: botIdentifier, is_bot: true },
+  }).message;
+  const click = (updateIdentifier, authorIdentifier, message = base) => ({
+    update_id: updateIdentifier,
+    callback_query: {
+      id: `click-${updateIdentifier}`,
+      from: { id: authorIdentifier, is_bot: false },
+      message,
+      data: "publish",
+    },
+  });
+  const batches = [
+    [
+      click(40, 77),
+      click(41, 42),
+      click(42, 42, { ...base, from: { id: 998, is_bot: true } }),
+      click(43, 42, { ...base, chat: { id: -1009999999999 } }),
+      click(44, 42, {
+        ...base,
+        is_topic_message: false,
+        message_thread_id: undefined,
+      }),
+    ],
+    [click(41, 42)],
+  ];
+  const answers = [];
+  const membershipReads = [];
+  const telegram = {
+    getUpdates: async () => batches.shift(),
+    getChatMember: async ({ chatIdentifier, userIdentifier }) => {
+      membershipReads.push([chatIdentifier, userIdentifier]);
+      return { status: userIdentifier === 42 ? "member" : "left" };
+    },
+    answerCallbackQuery: async ({ callbackIdentifier, text }) =>
+      answers.push([callbackIdentifier, text]),
+  };
+  const options = {
+    groupIdentifier,
+    botUsername,
+    botIdentifier,
+    telegram,
+    runInstruction: async () => ({ outcome: "done" }),
+  };
+  const bridge = new AgentBridge({ ...options, queue });
+  assert.equal(await bridge.pollOnce(), 5);
+  const reopened = new AdmissionQueue(join(directory, "admission.sqlite"), {
+    maxPending: 10,
+  });
+  t.after(() => reopened.close());
+  const secondBridge = new AgentBridge({ ...options, queue: reopened });
+  assert.equal(await secondBridge.pollOnce(), 1);
+  const request = await secondBridge.executeNext();
+  assert.deepEqual(
+    [
+      request.updateIdentifier,
+      request.messageIdentifier,
+      request.sessionKey,
+      request.authorIdentifier,
+      request.callbackData,
+    ],
+    [41, base.message_id, `${groupIdentifier}:7`, 42, "publish"],
+  );
+  assert.equal(await secondBridge.executeNext(), null);
+  assert.deepEqual(membershipReads, [
+    [groupIdentifier, 77],
+    [groupIdentifier, 42],
+    [groupIdentifier, 42],
+  ]);
+  assert.deepEqual(answers, [
+    ["click-40", defaultBridgeMessages.callbackDenied],
+    ["click-41", undefined],
+    ["click-42", defaultBridgeMessages.callbackDenied],
+    ["click-43", defaultBridgeMessages.callbackDenied],
+    ["click-44", defaultBridgeMessages.callbackDenied],
+    ["click-41", undefined],
+  ]);
+});

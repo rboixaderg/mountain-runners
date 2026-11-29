@@ -1,4 +1,4 @@
-# Especificació: Confirmació Del Merge Amb Una Pregunta I Una Resposta
+# Especificació: Confirmació del merge en dos passos
 
 ## Estat
 
@@ -16,42 +16,24 @@ afegeix la via acotada de reconciliació d'operador, la [T16](agent-audit-remedi
 fa caducar les preguntes i respon a confirmacions fora de context, i la
 [T26](agent-audit-remediation.md#t26-aplicar-lesmena) retira la reparació de CI.
 
+L'opció A substitueix el flux textual de T2. Els requisits textuals de T2 es conserven com a registre i no són vigents.
+Per al flux vigent, vegeu
+[Confirmació amb botons (T3)](#confirmació-amb-botons-t3).
+
 ## Objectiu
 
-Quan una persona verificada valida al tema la versió revisada, el servei respon
-amb una pregunta fixa. Només la resposta «Sí, a producció» d'aquella persona a
-aquella pregunta (acceptant les variants normalitzades sense exigir accents,
-comes ni la preposició «a») autoritza fusionar amb squash la PR i el SHA de la
-preview confirmada. El text no autoritza res més.
+La T3 permet que un membre verificat publiqui la versió revisada amb dos botons
+al mateix tema, sense haver d'escriure `/merge`.
 
 ## Límits I Decisions Confirmades
 
-La persona mantenidora confirma aquestes decisions el 22 de novembre de 2026 i
-les ajusta el 23 de novembre de 2026 abans de tancar la T2:
-
-- L'única autorització nova és la resposta «Sí, a producció» d'una persona
-  verificada a la pregunta fixa del servei (ajustada des de «Sí» el 23 de
-  novembre de 2026 per fer explícit l'impacte a producció, amb normalització
-  tancada que ignora majúscules, espais, accents, comes, la preposició «a» i
-  signes finals `.` o `!`). Autoritza només la PR i el SHA de la preview
-  confirmada vigent, resolts amb l'estat del servei i mai amb el text ni amb
-  dades del client.
-- La validació només provoca la pregunta. Cap prosa, cita o reenviament, text d'una
-  PR, del model o d'una eina, ni un assentiment simple com «Perfecte» o «Sí»
-  autoritza.
-- No hi ha model ni interfície ni credencial nova: la pregunta és un missatge i la
-  confirmació una resposta, i el transport de Telegram no canvia. El pont només
-  rep missatges nous (`message`): una edició mai no autoritza res, i un cop
-  enviada i admesa una confirmació vàlida no es pot anul·lar editant-la a la cua.
-- La fusió és a `main`. El desplegament s'inicia amb aquest push segons
-  `.github/workflows/artifact.yml` i els controls de producció de
-  [`docs/operations/web-and-releases.md`](../operations/web-and-releases.md#controls); el servei no fa cap operació nova, no
-  garanteix la publicació, no en consulta l'estat i no tanca cap PR sense fusionar.
-- Es mantenen la pertinença verificada, les comprovacions en verd, la branca al
-  dia, l'absència de bypass, el squash i l'absència d'auto-merge i de desplegament
-  per iniciativa del servei.
-- Les formes de `/merge` no canvien. «Publica-la» és una aprovació editorial, no un
-  merge.
+La persona mantenidora ha aprovat l'opció A. Els botons substitueixen la via
+textual de T2. Es mantenen les formes de `/merge`, la pertinença verificada,
+els controls del SHA i la branca, les comprovacions obligatòries en verd i
+el squash sense auto-merge ni excepcions d'administrador. La fusió a `main`
+inicia la cadena de desplegament existent. El servei no en garanteix el
+resultat ni tanca cap PR sense fusionar. L'aprovació editorial no autoritza
+cap merge.
 
 Derivat de T8.9, de l'ADR 0009 i del backlog, sense decisió nova:
 
@@ -65,16 +47,9 @@ Derivat de T8.9, de l'ADR 0009 i del backlog, sense decisió nova:
 
 ## Resultats Esperats
 
-- Una persona verificada respon a l'avís vigent amb «La feina està validada» i el
-  tema rep només la pregunta fixa. «Perfecte», qualsevol altre text, una
-  validació fora de context, un avís anterior o una persona no verificada no
-  reben cap pregunta.
-- La resposta «Sí, a producció» (o una variant normalitzada com «si, produccio»
-  o «sí, Produccio») d'aquella persona a aquella pregunta fusiona el SHA de la
-  preview i el tema n'informa. Una confirmació repetida, d'una altra persona,
-  reenviada o editada no autoritza cap merge, i si la preview, el cap, les
-  comprovacions o la feina han canviat, la confirmació no fusiona i ho diu
-  planerament.
+- Un membre verificat prem «Publicar al web» a l'avís vigent i rep la pregunta
+  si la versió és apta. Si la CI està pendent, rep un avís per tornar-ho a provar.
+- Només aquest membre pot confirmar la versió fixada o cancel·lar la pregunta.
 - `/merge` conserva les formes i els controls.
 
 ## Dependències I Ordre D'Inici
@@ -89,10 +64,11 @@ Derivat de T8.9, de l'ADR 0009 i del backlog, sense decisió nova:
 
 ## Tasques, Entregues I Seguiment
 
-| Tasca | Estat      | Dependències    | Resultat verificable                                               | PR                                                              |
-| ----- | ---------- | --------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
-| T1    | Completada | Esmena ADR 0013 | El merge fixa el SHA de la preview confirmada i lliurada           | [#294](https://github.com/rboixaderg/mountain-runners/pull/294) |
-| T2    | Completada | T1 i esmena ADR | «Sí, a producció» a la pregunta autoritza aquell merge i cap altre | [#298](https://github.com/rboixaderg/mountain-runners/pull/298) |
+| Tasca | Estat      | Dependències                  | Resultat verificable                                               | PR                                                              |
+| ----- | ---------- | ----------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
+| T1    | Completada | Esmena ADR 0013               | El merge fixa el SHA de la preview confirmada i lliurada           | [#294](https://github.com/rboixaderg/mountain-runners/pull/294) |
+| T2    | Completada | T1 i esmena ADR               | «Sí, a producció» a la pregunta autoritza aquell merge i cap altre | [#298](https://github.com/rboixaderg/mountain-runners/pull/298) |
+| T3    | En curs    | T1, T2 i esmena de l'ADR 0013 | La mateixa persona valida i confirma amb botons                    | Pendent                                                         |
 
 ### T1: Fixació Del Merge A La Preview Confirmada
 
@@ -134,6 +110,46 @@ aquella pregunta fusiona la PR i el SHA fixats.
 **PR:** una sola,
 `feat(phase-8-merge-confirmation-t2): confirm the merge with a question and a reply`.
 
+### T3: Confirmació amb botons
+
+**Abast:** transport de Telegram, flux de preview i merge, guia de Pi,
+documentació afectada i proves. **Exclusió:** canvis a `/merge`, credencials,
+desplegament i proves amb fusions reals. **PR:** una sola, amb la revisió de
+seguretat del diff complet. **Comprovacions mínimes:** `pnpm format:check`,
+`pnpm lint`, `pnpm docs:check` i `pnpm test:server`.
+
+## Confirmació amb botons (T3)
+
+1. L'avís de preview confirmada inclou «Publicar al web». Només compta
+   l'identificador de l'avís vigent que el servei ha desat al tema. Si la CI
+   està pendent o hi ha comprovacions en curs, el servei explica que encara
+   estan acabant i demana tornar a prémer el botó en uns minuts. Si hi ha una
+   versió més nova, una branca endarrerida o un bloqueig d'infraestructura,
+   conserva els avisos i el camí de sincronització aplicables.
+2. En validar, el servei envia la pregunta fixa sobre l'impacte a producció amb
+   «Sí, publicar a producció» i «Cancel·lar». Només la persona que ha iniciat
+   la validació pot usar-los. Un altre membre rep un avís privat i la pregunta
+   continua vigent. El vincle desat inclou la persona, el tema, l'avís, la
+   pregunta, la PR i el SHA. La pregunta caduca al cap de 24 hores i és d'un
+   sol ús. En confirmar, el servei torna a comprovar la pertinença, que no hi
+   hagi feina més nova i tots els controls de l'ADR 0013 abans de fusionar.
+3. El pont rep `message` i `callback_query` i deduplica per `update_id` a la
+   cua SQLite. Rebutja clics fora del grup privat o tema, contra missatges que
+   no són del bot o de persones sense pertinença verificada. Respon sempre a
+   Telegram amb un termini acotat i sense dades internes. Les dades del botó
+   trien només una acció admesa, mai la PR ni el SHA. El servei resol aquests
+   valors de `publications` i `merge_questions` a partir del missatge real i
+   la clau de sessió. Si retirar el teclat falla, no canvia el resultat.
+4. El text lliure no autoritza el merge. Si algú pregunta com publicar al web,
+   Pi indica que premi «Publicar al web» a l'avís de preview. Això no canvia
+   l'aprovació editorial dels esborranys de notícies o blog.
+
+Les proves de T3 simulen els dos clics, la cancel·lació, un no-membre, un segon
+membre, dades de botó manipulades, un avís antic, clics concurrents o repetits,
+CI pendent, pertinença revocada i feina posterior al tema. Comproven que només
+la confirmació autoritzada pot demanar una única fusió amb el SHA fixat i que
+`/merge` continua operatiu.
+
 ## Fixació Del Merge (T1)
 
 - L'únic que fixa el SHA és l'avís de preview confirmada i lliurada, amb
@@ -151,7 +167,9 @@ aquella pregunta fusiona la PR i el SHA fixats.
   resta de controls no canvien. `/merge <PR> <SHA>` pot reconciliar un resultat
   desconegut sense cap preview nova. La reconciliació no executa cap merge.
 
-## Pregunta Fixa
+## Pregunta fixa de T2 (històric)
+
+Aquest text és el de T2. Els botons de T3 el substitueixen.
 
 El servei fa la pregunta només quan es compleixen totes aquestes condicions:
 
@@ -183,7 +201,7 @@ falla o és incert, no hi ha cap pregunta vàlida. Un avís substituït per un d
 nou també és inert. Qualsevol altre text (inclosa una validació fora de l'avís
 vigent) segueix el camí actual i no fusiona res.
 
-## Confirmació Amb «Sí, a producció»
+## Confirmació textual de T2 (històric)
 
 - Només compta la resposta directa «Sí, a producció» a aquella pregunta, de la
   mateixa persona verificada, comprovada de nou, al mateix grup i tema, en un
@@ -263,8 +281,7 @@ Aquests requisits es deriven de les decisions anteriors; no són decisions noves
 
 ## Fora D'Abast
 
-- Qualsevol interfície específica; interpretar prosa o autoritzar per un text que no
-  sigui la resposta normalitzada «Sí, a producció».
+- Interpretar prosa com a autorització o afegir altres vies de confirmació.
 - Canviar les formes o els controls de `/merge` més enllà de la font del SHA que
   proposa l'esmena, o tractar «publica-la» com una autorització de merge.
 - Consultar l'estat de producció o corregir permisos d'Actions, el flux de la
@@ -277,30 +294,31 @@ Aquests requisits es deriven de les decisions anteriors; no són decisions noves
 
 ## Criteris D'Acceptació
 
-1. L'esmena de l'ADR 0013 és proposada i es fusiona abans de la implementació,
-   sense activar cap permís; la primera fusió real requereix l'aprovació de la
-   persona mantenidora.
+1. L'esmena original de T1 i T2 es va fusionar abans d'implementar aquelles
+   tasques. L'opció A de T3 té l'aprovació de la persona mantenidora i la seva
+   esmena s'inclou al mateix lliurament. Això no activa permisos. La primera
+   fusió real requereix l'aprovació explícita de la persona mantenidora.
 2. El merge fixa el SHA de la preview confirmada i lliurada, amb l'identificador
    del missatge desat després de l'enviament. No fusiona sense preview vigent, amb
    un cap anterior, amb lliurament pendent o incert, sense etiqueta, amb
    `preview-revoked`, amb feina més nova o amb una publicació posterior sense avís
    confirmat. Les formes de `/merge` no canvien; `/merge <PR> <SHA>` reconcilia un
    incert sense preview nova, sense repetir ni saltar controls.
-3. «La feina està validada» a l'avís vigent, d'una persona verificada, respon només
-   amb la pregunta fixa i no inicia cap torn de model.
-4. «Perfecte», qualsevol altre text, un avís anterior, una persona no verificada,
-   un `external_reply`, una cita, un reenviament, una edició o un fitxer o llegenda
-   no reben cap pregunta ni autoritzen el merge. La T16 de l'auditoria concreta
-   la resposta a confirmacions fora de context.
-5. Només la resposta «Sí, a producció» (normalitzada sense exigir accents, comes
-   ni «a») d'aquella persona a aquella pregunta fusiona amb squash la PR i el
-   SHA fixats; la fusió és a `main`, el desplegament s'inicia amb el push i cap
-   PR es tanca sense fusionar.
+3. «Publicar al web» a l'avís vigent, premut per un membre verificat, obre la
+   pregunta sense iniciar cap torn de model. Si la CI està pendent, indica que
+   cal tornar a prémer el botó en uns minuts.
+4. Un clic fora de context, dades de botó manipulades o text lliure no autoritzen
+   cap fusió. Un altre membre no pot confirmar ni cancel·lar la pregunta i rep
+   un avís privat. El pont deduplica els clics a la cua i respon a Telegram.
+5. Només «Sí, publicar a producció» premut per la mateixa persona a la pregunta
+   vigent fusiona amb squash la PR i el SHA fixats, després de les comprovacions.
+   «Cancel·lar» consumeix la pregunta sense fusionar. La pregunta caduca al cap
+   de 24 hores.
 6. Una comprovació fallida o no concloent, un canvi de SHA, la retirada de
    l'etiqueta o una preview revocada no fusionen i responen en llenguatge planer.
 7. Una confirmació duplicada, també després d'un reinici, o un estat incert no
    fusionen dues vegades i fallen en tancat.
-8. No hi ha model, interfície nova, credencial ni operació de GitHub nova, i cap
-   PR/SHA no surt del text.
+8. La confirmació no passa pel model, no afegeix credencials ni operacions de
+   GitHub i no resol la PR ni el SHA a partir de dades del client.
 9. Cap prova no fa cap merge real; la verificació manual queda per a després de
    l'activació aprovada.

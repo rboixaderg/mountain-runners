@@ -46,7 +46,7 @@ import { openIdentifierNames } from "../../repository/identifiers.mjs";
 import { createCiWatchWorker } from "../../workflow/ci-watch.mjs";
 import {
   createMergeRequests,
-  mergeConfirmationOutcome,
+  mergeCallbackOutcome,
 } from "../../workflow/merge-request.mjs";
 import { createPreviewRequests } from "../../workflow/preview-request.mjs";
 import { createProjectRunner } from "../../workflow/project-runner.mjs";
@@ -249,7 +249,10 @@ export async function startService({
   // checks of finished topics on GitHub run exclusively inside
   // `AgentBridge.runWhenIdle` so they can never overlap with a sandboxed turn or
   // shutdown.
-  const isServiceIdle = () => !queue.isBlocked();
+  // Reception continues during a turn, so an instruction can wait in the queue
+  // when the idle hook runs: retention must not touch its worktree first.
+  const isServiceIdle = () =>
+    !queue.isBlocked() && !queue.hasPendingInstructions();
 
   let retentionDue = true;
   function requestRetention() {
@@ -279,6 +282,7 @@ export async function startService({
                 defaultRequestTimeoutMilliseconds,
               ),
             }),
+          isServiceIdle,
           signal: retentionSignal,
           logger,
         });
@@ -303,6 +307,9 @@ export async function startService({
           error instanceof Error ? error.message : "unknown",
         );
       }
+    }
+    if (!isServiceIdle()) {
+      return;
     }
     try {
       const attachments = pruneStoredAttachments({
@@ -350,13 +357,18 @@ export async function startService({
     store: mergeRequests,
     findDeliveredPreview: (sessionKey) =>
       publications.deliveredPreview(sessionKey),
+    // A button click is decided by the service, never published work. It never
+    // counts as newer work of the topic, so a repeated or concurrent click
+    // cannot block the authorization it belongs to.
     hasNewerWork: ({ sessionKey, updateIdentifier }) =>
-      queue.hasOtherInstructions(sessionKey, updateIdentifier) ||
-      publications.hasUnreportedWork(sessionKey),
+      queue.hasOtherInstructions(sessionKey, updateIdentifier, {
+        ignoringCallbacks: true,
+      }) || publications.hasUnreportedWork(sessionKey),
     hasInterveningInstructions: (range) =>
       queue.hasInterveningInstructions({
         ...range,
-        excludingOutcome: mergeConfirmationOutcome,
+        excludingOutcome: mergeCallbackOutcome,
+        ignoringRejectedCallbacks: true,
       }),
     verifyMembership: verifyAuthorMembership,
     synchronizeBehind: (request, target, options) =>
@@ -429,13 +441,15 @@ export async function startService({
     telegram,
     queue,
     runInstruction: runner,
+    // A click never waits for a turn or reaches the model. The filter runs before
+    // admission so an unusable button, another member or a question that already
+    // ended is answered privately and consumes nothing.
+    callbackRefusal: (callback) => mergeWorker.callbackRefusal(callback),
     shouldAcknowledge: (classification) =>
-      (!config.webResearch ||
-        ![disclosureApprovalReply, disclosureCancellationReply].includes(
-          classification.text,
-        )) &&
-      mergeWorker.contextualIntent(classification, classification.text) ===
-        null,
+      !config.webResearch ||
+      ![disclosureApprovalReply, disclosureCancellationReply].includes(
+        classification.text,
+      ),
     botIdentifier: identity.id,
     disableLinkPreview: config.webResearch !== null,
     onServiceReport: recordServiceNote,

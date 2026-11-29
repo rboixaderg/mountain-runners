@@ -281,6 +281,37 @@ function directReplyMessageIdentifier(message, { botIdentifier }, text) {
   return repliedIdentifier;
 }
 
+export function classifyCallback(update, { groupIdentifier, botIdentifier }) {
+  const callback = update.callback_query;
+  const message = callback?.message;
+  if (
+    typeof callback?.id !== "string" ||
+    callback.id.length === 0 ||
+    !Number.isSafeInteger(update.update_id) ||
+    !Number.isSafeInteger(callback.from?.id) ||
+    callback.from.is_bot !== false ||
+    String(message?.chat?.id) !== groupIdentifier ||
+    message.from?.id !== botIdentifier ||
+    message.from?.is_bot !== true ||
+    message.is_topic_message !== true ||
+    !Number.isSafeInteger(message.message_thread_id) ||
+    message.message_thread_id <= 0 ||
+    !Number.isSafeInteger(message.message_id) ||
+    message.message_id <= 0 ||
+    typeof callback.data !== "string" ||
+    callback.data.length === 0 ||
+    Buffer.byteLength(callback.data) > 64
+  )
+    return null;
+  return {
+    updateIdentifier: update.update_id,
+    messageIdentifier: message.message_id,
+    sessionKey: `${message.chat.id}:${message.message_thread_id}`,
+    authorIdentifier: callback.from.id,
+    callbackData: callback.data,
+  };
+}
+
 /**
  * Decide whether an update is an instruction for the agent.
  *

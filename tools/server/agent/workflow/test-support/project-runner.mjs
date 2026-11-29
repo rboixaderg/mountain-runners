@@ -15,7 +15,10 @@ export function createTestProjectRunner(options) {
     topicJobs: { bindingOf: () => null, bind() {} },
     sessionNotes: { claim: () => [], deliver() {}, release() {}, addNote() {} },
     requestMerge: () => assert.fail("no merge is expected"),
-    requestMergeConfirmation: { contextualIntent: () => null },
+    requestMergeConfirmation: {
+      callbackRefusal: () => undefined,
+      handleCallback: () => assert.fail("no button click is expected"),
+    },
     researchReview: createResearchReview({
       directory: join(options.config.paths.state, "research-review"),
     }),

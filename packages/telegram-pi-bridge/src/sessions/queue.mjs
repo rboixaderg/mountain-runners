@@ -31,6 +31,10 @@ const schema = `
     outcome TEXT,
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS instruction_callbacks (
+    update_identifier INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS trace (
     sequence INTEGER PRIMARY KEY,
     update_identifier INTEGER,
@@ -113,6 +117,7 @@ export class AdmissionQueue {
     attachments = [],
     replyMessageIdentifier = null,
     exactDirectReply = false,
+    callbackData,
   }) {
     return this.#transaction(() => {
       const existing = this.#database
@@ -157,6 +162,14 @@ export class AdmissionQueue {
           this.#now().toISOString(),
         );
 
+      if (callbackData !== undefined) {
+        this.#database
+          .prepare(
+            "INSERT INTO instruction_callbacks (update_identifier, data) VALUES (?, ?)",
+          )
+          .run(updateIdentifier, callbackData);
+      }
+
       if (outcome === "queue_blocked") return "rejected_blocked";
       if (outcome === "queue_full") return "rejected_full";
       return "accepted";
@@ -178,7 +191,8 @@ export class AdmissionQueue {
         .prepare(
           `SELECT sequence, update_identifier, message_identifier, session_key,
                   author_identifier, instruction, attachments,
-                  reply_message_identifier, exact_direct_reply
+                  reply_message_identifier, exact_direct_reply,
+                  (SELECT data FROM instruction_callbacks WHERE update_identifier = instructions.update_identifier) AS callback_data
            FROM instructions
            WHERE status = 'pending'
            ORDER BY sequence
@@ -204,6 +218,9 @@ export class AdmissionQueue {
           request.attachments === null ? [] : JSON.parse(request.attachments),
         replyMessageIdentifier: request.reply_message_identifier,
         exactDirectReply: request.exact_direct_reply === 1,
+        ...(request.callback_data === null
+          ? {}
+          : { callbackData: request.callback_data }),
       };
     });
   }
@@ -300,16 +317,42 @@ export class AdmissionQueue {
   }
 
   /**
-   * Whether the session has another instruction pending or running besides the
-   * given one: work that the person has not seen the result of.
+   * True while any admitted instruction waits to run. Idle work that may change
+   * a worktree must not start in this state.
    */
-  hasOtherInstructions(sessionKey, updateIdentifier) {
+  hasPendingInstructions() {
+    return (
+      this.#database
+        .prepare("SELECT 1 FROM instructions WHERE status = 'pending' LIMIT 1")
+        .get() !== undefined
+    );
+  }
+
+  /**
+   * Whether the session has another instruction pending or running besides the
+   * given one: work that the person has not seen the result of. A button click
+   * is not work of its own, so `ignoringCallbacks` leaves clicks out: a repeated
+   * or concurrent click never blocks the authorization it belongs to.
+   */
+  hasOtherInstructions(
+    sessionKey,
+    updateIdentifier,
+    { ignoringCallbacks = false } = {},
+  ) {
+    const callbacks =
+      ignoringCallbacks === true
+        ? `AND NOT EXISTS (
+             SELECT 1 FROM instruction_callbacks
+             WHERE instruction_callbacks.update_identifier = instructions.update_identifier
+           )`
+        : "";
     return (
       this.#database
         .prepare(
           `SELECT 1 FROM instructions
            WHERE session_key = ? AND update_identifier <> ?
              AND status IN ('pending', 'running')
+             ${callbacks}
            LIMIT 1`,
         )
         .get(sessionKey, updateIdentifier) !== undefined
@@ -344,6 +387,7 @@ export class AdmissionQueue {
     afterUpdateIdentifier,
     updateIdentifier,
     excludingOutcome,
+    ignoringRejectedCallbacks = false,
   }) {
     const after = this.#database
       .prepare(
@@ -365,15 +409,17 @@ export class AdmissionQueue {
       return true;
     }
     const excluded = excludingOutcome ?? null;
-    const query =
-      excluded === null
-        ? `SELECT COUNT(*) AS count FROM instructions
-           WHERE session_key = ?
-             AND sequence > ? AND sequence < ?`
-        : `SELECT COUNT(*) AS count FROM instructions
-           WHERE session_key = ?
-             AND sequence > ? AND sequence < ?
-             AND (outcome IS NULL OR outcome <> ?)`;
+    const outcomeFilter =
+      excluded === null ? "" : "AND (outcome IS NULL OR outcome <> ?)";
+    const rejectedCallbackFilter = ignoringRejectedCallbacks
+      ? `AND NOT (status = 'rejected' AND EXISTS (
+           SELECT 1 FROM instruction_callbacks
+           WHERE instruction_callbacks.update_identifier = instructions.update_identifier
+         ))`
+      : "";
+    const query = `SELECT COUNT(*) AS count FROM instructions
+                   WHERE session_key = ? AND sequence > ? AND sequence < ?
+                   ${outcomeFilter} ${rejectedCallbackFilter}`;
     const parameters =
       excluded === null
         ? [sessionKey, after.sequence, current.sequence]

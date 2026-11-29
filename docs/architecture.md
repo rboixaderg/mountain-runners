@@ -110,6 +110,8 @@ i accessible des d'un grup privat de Telegram.
   recorregut d'una petició i estat de l'aplicació.
 - [ADR 0013](decisions/0013-private-development-agent-boundary.md#decisió-vigent):
   frontera de confiança, permisos i controls del merge.
+- [Confirmació amb botons](specs/preview-merge-confirmation.md#confirmació-amb-botons-t3):
+  especificació del flux de Telegram.
 - [Operació de l'agent](operations/agent.md): instal·lació, actualització,
   verificació i recuperació.
 
