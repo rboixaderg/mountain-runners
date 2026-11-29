@@ -130,6 +130,8 @@ callback d'execució. És el lloc per refusar un botó desconegut, un clic d'una
 altra persona o una pregunta que ja no és vigent. Un clic admès no compta com a
 feina del tema: `hasOtherInstructions` admet `ignoringCallbacks` perquè un clic
 repetit no bloquegi l'autorització que ell mateix inicia.
+`hasInterveningInstructions` admet `ignoringRejectedCallbacks` per excloure els
+clics que la cua ha rebutjat. L'opció no exclou els missatges rebutjats.
 
 S'admeten les fotos comprimides de Telegram i els documents JPEG, PNG i WebP.
 D'una foto es pren la mida més gran, que Telegram envia com a JPEG. El límit

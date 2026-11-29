@@ -162,7 +162,7 @@ export class AdmissionQueue {
           this.#now().toISOString(),
         );
 
-      if (outcome === null && callbackData !== undefined) {
+      if (callbackData !== undefined) {
         this.#database
           .prepare(
             "INSERT INTO instruction_callbacks (update_identifier, data) VALUES (?, ?)",
@@ -387,6 +387,7 @@ export class AdmissionQueue {
     afterUpdateIdentifier,
     updateIdentifier,
     excludingOutcome,
+    ignoringRejectedCallbacks = false,
   }) {
     const after = this.#database
       .prepare(
@@ -408,15 +409,17 @@ export class AdmissionQueue {
       return true;
     }
     const excluded = excludingOutcome ?? null;
-    const query =
-      excluded === null
-        ? `SELECT COUNT(*) AS count FROM instructions
-           WHERE session_key = ?
-             AND sequence > ? AND sequence < ?`
-        : `SELECT COUNT(*) AS count FROM instructions
-           WHERE session_key = ?
-             AND sequence > ? AND sequence < ?
-             AND (outcome IS NULL OR outcome <> ?)`;
+    const outcomeFilter =
+      excluded === null ? "" : "AND (outcome IS NULL OR outcome <> ?)";
+    const rejectedCallbackFilter = ignoringRejectedCallbacks
+      ? `AND NOT (status = 'rejected' AND EXISTS (
+           SELECT 1 FROM instruction_callbacks
+           WHERE instruction_callbacks.update_identifier = instructions.update_identifier
+         ))`
+      : "";
+    const query = `SELECT COUNT(*) AS count FROM instructions
+                   WHERE session_key = ? AND sequence > ? AND sequence < ?
+                   ${outcomeFilter} ${rejectedCallbackFilter}`;
     const parameters =
       excluded === null
         ? [sessionKey, after.sequence, current.sequence]

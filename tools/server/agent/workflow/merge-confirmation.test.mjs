@@ -485,13 +485,30 @@ test("pressing Publicar al web on a pull request that changes infrastructure ref
   );
 });
 
+test("a failed question send reports that the member can retry without authorizing a merge", async (context) => {
+  const scenario = setup(context);
+  scenario.deliverPreview();
+  scenario.telegram.sendError = new Error("network");
+
+  const result = await publish(scenario);
+
+  assert.equal(scenario.attempts.length, 1);
+  assert.equal(storedQuestion(scenario), undefined);
+  assert.deepEqual(scenario.github.merges, []);
+  assert.equal(
+    result.report,
+    "No he pogut enviar la pregunta de confirmació. No s'ha fusionat res. Torna a prémer «Publicar al web».",
+  );
+  assert.equal(scenario.traces.at(-1)?.action, "merge_refused");
+  assert.equal(
+    scenario.traces.at(-1)?.detail,
+    "question_send_failed #200 aaaaaaa",
+  );
+  assertInvalidQuestion(await confirm(scenario));
+  assert.deepEqual(scenario.github.merges, []);
+});
+
 for (const [name, configureSend] of [
-  [
-    "a failed send",
-    (telegram) => {
-      telegram.sendError = new Error("network");
-    },
-  ],
   [
     "a send without an identifier",
     (telegram) => {

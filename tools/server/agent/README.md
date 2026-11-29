@@ -206,13 +206,17 @@ validació usa els botons: un altre membre rep una resposta privada
 24 hores i es consumeix un sol cop; en confirmar, el servei torna a comprovar la
 pertinença, que no hi hagi feina més nova ni cap merge obert i la resta de
 controls, i retira els botons. Si retirar el teclat falla, el resultat no canvia.
+Si Telegram retorna un error en enviar la pregunta, el servei no desa cap
+confirmació vàlida. Registra la fallada al rastre i intenta avisar que cal tornar a prémer
+«Publicar al web».
 
 El text lliure no autoritza el merge: «La feina està validada» i «Sí, a producció»
 són conversa ordinària del tema, i un missatge que és un clic no arriba mai al
 model ([`workflow/run-instruction.mjs`](workflow/run-instruction.mjs)). Un clic no
-compta com a feina del tema, així que un clic repetit no bloqueja l'autorització
-que ell mateix inicia. El pont només admet el clic d'un membre verificat sobre un
-missatge del bot del mateix tema i respon sempre a Telegram; el contracte és al
+compta com a feina del tema. Si la cua és plena i rebutja el clic, es pot tornar
+a confirmar la mateixa pregunta quan hi hagi lloc i encara sigui vigent. El pont
+només admet el clic d'un membre verificat sobre un missatge del bot del mateix
+tema i respon sempre a Telegram; el contracte és al
 [pont de Telegram](../../../packages/telegram-pi-bridge/README.md#pont-de-telegram).
 
 Si la branca va endarrerida, el servei integra `main` i valida i publica el canvi

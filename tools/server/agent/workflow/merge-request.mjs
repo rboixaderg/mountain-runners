@@ -83,6 +83,7 @@ const refusals = {
   newerWork: "newer_work",
   alreadyHandled: "already_handled",
   invalidQuestion: "invalid_question",
+  questionSendFailed: "question_send_failed",
   staleNotice: "stale_notice",
   checksPending: "checks_pending",
   alreadyInProgress: "already_in_progress",
@@ -1045,7 +1046,12 @@ export function createMergeRequests({
         "merge_question_failed",
         error instanceof Error ? error.name : "unknown",
       );
-      return quietCallback;
+      return refuse(
+        request,
+        refusals.questionSendFailed,
+        mergeReports.questionSendFailed,
+        target,
+      );
     }
   }
 

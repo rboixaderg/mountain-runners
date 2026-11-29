@@ -850,6 +850,8 @@ export const mergeKeyboards = Object.freeze({
 export const mergeReports = {
   question:
     "Segur que vols donar aquesta feina per acabada? Si confirmes, els canvis d'aquesta versió es fusionaran i es publicaran a producció si el desplegament acaba bé. Prem «Sí, publicar a producció» per confirmar.",
+  questionSendFailed:
+    "No he pogut enviar la pregunta de confirmació. No s'ha fusionat res. Torna a prémer «Publicar al web».",
   staleQuestion:
     "Aquesta pregunta ja no correspon a la feina vigent. No s'ha fusionat res.",
   invalidQuestion:

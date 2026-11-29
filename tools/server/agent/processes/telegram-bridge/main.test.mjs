@@ -14,6 +14,7 @@ import { test } from "node:test";
 import { AdmissionQueue } from "telegram-pi-bridge/sessions";
 import {
   mergeCallbackActions,
+  bridgeMessages,
   mergeCallbackAnswers,
   mergeKeyboards,
   mergeReports,
@@ -862,12 +863,18 @@ async function runMergeCommand(
     prepare = () => {},
     deliveredPreview = true,
     ciNoticePending = false,
+    maxPendingInstructions,
     // Writes the publication before the start instead of recording it.
     seed,
     github = mergeGithub(),
   },
 ) {
   const { environment, statePath } = environmentFor(context);
+  if (maxPendingInstructions !== undefined) {
+    environment.MOUNTAIN_AGENT_MAX_PENDING_INSTRUCTIONS = String(
+      maxPendingInstructions,
+    );
+  }
   seed?.(statePath);
   const replies = [];
   const answers = [];
@@ -1068,6 +1075,31 @@ test("a repeated confirm click never blocks the merge it authorizes", async (con
     mergeReports.question,
     mergeReports.merged(mergedTarget),
     mergeReports.alreadyHandled,
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+});
+
+test("a confirmation rejected by a full queue can be retried", async (context) => {
+  const { answers, replies, merges } = await runMergeCommand(context, {
+    maxPendingInstructions: 1,
+    updates: [mergeClick(100, 51)],
+    followups: [
+      [
+        mergeClick(101, 51, 556),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+      mergeClick(103, 71, 555, mergeCallbackActions.confirm),
+    ],
+  });
+
+  assert.deepEqual(
+    answers.map(({ text }) => text),
+    [undefined, undefined, bridgeMessages.queueFull, undefined],
+  );
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
   ]);
   assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
 });

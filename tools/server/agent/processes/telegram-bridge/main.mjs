@@ -368,6 +368,7 @@ export async function startService({
       queue.hasInterveningInstructions({
         ...range,
         excludingOutcome: mergeCallbackOutcome,
+        ignoringRejectedCallbacks: true,
       }),
     verifyMembership: verifyAuthorMembership,
     synchronizeBehind: (request, target, options) =>
