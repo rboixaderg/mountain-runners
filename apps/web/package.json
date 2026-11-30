@@ -31,7 +31,7 @@
     "@types/mdast": "4.0.4",
     "jsdom": "31.0.1",
     "typescript": "6.0.3",
-    "vite": "8.3.8",
-    "vitest": "5.1.1"
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
   }
 }
