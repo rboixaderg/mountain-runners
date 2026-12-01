@@ -160,7 +160,7 @@ export function createWebResearch({
 
   return async function webResearch(operationRequest, context) {
     try {
-      const { operation, input } = operationRequest;
+      const { operation, input, privateData = false } = operationRequest;
       const {
         signal,
         offerDisclosure,
@@ -174,14 +174,21 @@ export function createWebResearch({
         (signal !== undefined && !(signal instanceof AbortSignal)) ||
         signal?.aborted ||
         typeof input !== "string" ||
+        typeof privateData !== "boolean" ||
         forbidden(input) ||
         typeof recordSource !== "function" ||
         typeof offerDisclosure !== "function"
       )
         return failure();
-      const admit = (request, isPublic) => {
+      // Requests the model marks as carrying private data, or as doubtful,
+      // need an exact listed value or a confirmation. The others are sent
+      // directly; detected secrets and identifiers are refused in every case.
+      // Only a private request is ever offered, so resuming an approval keeps
+      // every later hop, such as a redirect, private.
+      const isPrivate = privateData || approvedRequest !== undefined;
+      const admit = (request, listed) => {
         if (forbidden(request.input)) return false;
-        if (isPublic) return true;
+        if (listed || !isPrivate) return true;
         if (
           approvedRequest &&
           typeof approvedRequest === "object" &&

@@ -239,6 +239,19 @@ test("keeps the safety rules whatever the audience", () => {
   assert.match(prompt, /SUMMARY is public\./u);
 });
 
+test("tells the model when to search the web and when to flag private data", () => {
+  const prompt = promptFor("quan és la propera cursa?");
+
+  assert.match(
+    prompt,
+    /When the web_research tool is available, use it for current or external information the repository does not contain, to read a URL the person gives, or when the person asks you to search\./u,
+  );
+  assert.match(
+    prompt,
+    /Set privateData to true when the query or URL contains or may contain private data, or when you are unsure\./u,
+  );
+});
+
 test("publishes a post only on an explicit request, with the instant the service gives", () => {
   const prompt = promptFor("publica-la");
 

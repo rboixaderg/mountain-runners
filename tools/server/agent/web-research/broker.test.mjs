@@ -77,7 +77,55 @@ function page(body, contentType = "text/html") {
   );
 }
 
-test("only exact public queries or a consumed matching approval reach Brave", async () => {
+test("sends an unflagged public query without confirmation and offers a flagged one", async () => {
+  const calls = [];
+  const broker = createWebResearch({
+    ...config,
+    requestBrave: async (url) => {
+      calls.push(url);
+      return new Response(JSON.stringify({ web: { results: [] } }), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const state = context();
+  assert.deepEqual(
+    await broker({ operation: "search", input: "ultra pirineu 2026" }, state),
+    { kind: "result", data: { trust: "untrusted", snippets: [] }, sources: [] },
+  );
+  assert.deepEqual(
+    await broker(
+      { operation: "search", input: "ultra pirineu 2026", privateData: false },
+      state,
+    ),
+    { kind: "result", data: { trust: "untrusted", snippets: [] }, sources: [] },
+  );
+  assert.deepEqual(state.offers, []);
+  assert.deepEqual(
+    await broker(
+      { operation: "search", input: "member name race", privateData: true },
+      state,
+    ),
+    pending,
+  );
+  assert.deepEqual(state.offers, [
+    {
+      operation: "search",
+      destination: "https://api.search.brave.com",
+      input: "member name race",
+    },
+  ]);
+  assert.deepEqual(
+    await broker(
+      { operation: "search", input: "ultra", privateData: "no" },
+      state,
+    ),
+    unavailable,
+  );
+  assert.equal(calls.length, 2);
+});
+
+test("only exact public queries or a consumed matching approval reach Brave when the request is flagged", async () => {
   const calls = [];
   const broker = createWebResearch({
     ...config,
@@ -116,7 +164,10 @@ test("only exact public queries or a consumed matching approval reach Brave", as
   });
   assert.deepEqual(state.recorded, result.sources);
   assert.deepEqual(
-    await broker({ operation: "search", input: "private question" }, state),
+    await broker(
+      { operation: "search", input: "private question", privateData: true },
+      state,
+    ),
     pending,
   );
   assert.deepEqual(state.offers[0], {
@@ -127,7 +178,11 @@ test("only exact public queries or a consumed matching approval reach Brave", as
   const approvedRequest = state.offers[0];
   assert.deepEqual(
     await broker(
-      { operation: "search", input: "private question changed" },
+      {
+        operation: "search",
+        input: "private question changed",
+        privateData: true,
+      },
       { ...state, approvedRequest },
     ),
     pending,
@@ -135,7 +190,7 @@ test("only exact public queries or a consumed matching approval reach Brave", as
   assert.equal(
     (
       await broker(
-        { operation: "search", input: "private question" },
+        { operation: "search", input: "private question", privateData: true },
         { ...state, approvedRequest },
       )
     ).kind,
@@ -143,7 +198,7 @@ test("only exact public queries or a consumed matching approval reach Brave", as
   );
   assert.deepEqual(
     await broker(
-      { operation: "search", input: "private question" },
+      { operation: "search", input: "private question", privateData: true },
       { ...state, approvedRequest },
     ),
     pending,
@@ -233,7 +288,11 @@ test("checks redirects before DNS, offers exact DNS and HTTP recipients, and res
   const state = context();
   assert.deepEqual(
     await broker(
-      { operation: "read", input: "https://example.com/start" },
+      {
+        operation: "read",
+        input: "https://example.com/start",
+        privateData: true,
+      },
       state,
     ),
     pending,
@@ -256,6 +315,37 @@ test("checks redirects before DNS, offers exact DNS and HTTP recipients, and res
   assert.deepEqual(state.recorded, result.sources);
 });
 
+test("a resumed private read does not disclose its redirect target without confirmation", async (testContext) => {
+  const events = network(testContext, [
+    Buffer.from(
+      "HTTP/1.1 302 Found\r\nLocation: https://other.example/secret-path?token=abc\r\nContent-Length: 0\r\n\r\n",
+    ),
+  ]);
+  const broker = createWebResearch(config);
+  const state = context();
+  assert.deepEqual(
+    await broker(
+      { operation: "read", input: "https://example.com/", privateData: true },
+      state,
+    ),
+    pending,
+  );
+  const approvedRequest = state.offers[0];
+  assert.deepEqual(
+    await broker(
+      { operation: "read", input: approvedRequest.input },
+      { ...state, approvedRequest },
+    ),
+    pending,
+  );
+  assert.deepEqual(state.offers[1], {
+    operation: "read",
+    destination: "DNS: configured resolver; HTTP: https://other.example",
+    input: "https://other.example/secret-path?token=abc",
+  });
+  assert.deepEqual(events, ["dns:example.com.", "dns:example.com.", "connect"]);
+});
+
 test("IP disclosures omit DNS and rejected or secret redirects never resolve", async (testContext) => {
   const events = network(testContext, [
     Buffer.from(
@@ -268,7 +358,10 @@ test("IP disclosures omit DNS and rejected or secret redirects never resolve", a
   });
   const state = context();
   assert.deepEqual(
-    await broker({ operation: "read", input: "https://8.8.8.8/" }, state),
+    await broker(
+      { operation: "read", input: "https://8.8.8.8/", privateData: true },
+      state,
+    ),
     pending,
   );
   assert.equal(state.offers[0].destination, "HTTP: https://8.8.8.8");

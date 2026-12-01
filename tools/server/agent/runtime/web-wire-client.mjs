@@ -15,6 +15,8 @@ export async function requestWebResearch(request, signal) {
     signal?.aborted ||
     !["search", "read"].includes(request.operation) ||
     typeof request.input !== "string" ||
+    (request.privateData !== undefined &&
+      typeof request.privateData !== "boolean") ||
     request.input.length === 0 ||
     Buffer.byteLength(request.input) > maxInputBytes
   )

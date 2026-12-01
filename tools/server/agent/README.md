@@ -293,9 +293,11 @@ de la llista del servei i no segueix enllaços simbòlics.
 Amb un token de Brave, el model pot cercar i llegir pàgines públiques. El sandbox
 no té xarxa ni el token: el servei fa les consultes pel descriptor 3 de Pi
 (`runtime/web-wire-server.mjs`, `web-research/broker.mjs`). Refusa destinacions
-internes i revalida cada redirecció. Les consultes i URL fora de les llistes
-revisades requereixen confirmació; els secrets i identificadors privats detectats
-no s'envien ni amb confirmació. Si la consulta confirmada dona resultat, Pi pot
+internes i revalida cada redirecció. Les consultes i URL públiques s'envien
+directament. El model marca amb `privateData` les peticions que poden contenir
+dades privades o en què té dubtes; només aquestes requereixen un valor exacte de
+les llistes revisades o una confirmació. Els secrets i identificadors privats
+detectats no s'envien ni amb confirmació. Si la consulta confirmada dona resultat, Pi pot
 reprendre la feina original amb aquestes dades no fiables.
 
 Abans del push d'una feina que ha rebut recerca, una persona autoritzada n'ha

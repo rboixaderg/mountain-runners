@@ -39,6 +39,25 @@ async function exchange(client, request) {
   return JSON.parse((await reply)[0].toString());
 }
 
+test("passes the private data flag to the service", async () => {
+  const calls = [];
+  const { client, close } = connection(async (request) => {
+    calls.push(request);
+    return { sources: [] };
+  });
+  try {
+    const flagged = { operation: "search", input: "member", privateData: true };
+    assert.deepEqual(await exchange(client, flagged), {
+      ok: true,
+      result: { sources: [] },
+    });
+    assert.deepEqual(calls, [flagged]);
+  } finally {
+    close();
+    client.destroy();
+  }
+});
+
 test("accepts only sequential search and read requests and redacts handler failures", async () => {
   const calls = [];
   const { client, close } = connection(async (request, { signal }) => {
@@ -82,6 +101,7 @@ test(
       "not json\n",
       `${JSON.stringify({ operation: "fetch", input: "x" })}\n`,
       `${JSON.stringify({ operation: "search", input: "x", headers: {} })}\n`,
+      `${JSON.stringify({ operation: "search", input: "x", privateData: "yes" })}\n`,
       `${JSON.stringify({ operation: "search", input: "x".repeat(4097) })}\n`,
       "x".repeat(32769),
     ]) {

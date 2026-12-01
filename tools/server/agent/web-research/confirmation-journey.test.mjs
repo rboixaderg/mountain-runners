@@ -92,7 +92,10 @@ test("a confirmed Telegram search drains the queue, rechecks membership and tain
         worktreeName: "topic-worktree",
         signal,
       });
-      const result = await turn.tool({ operation: "search", input: query }, {});
+      const result = await turn.tool(
+        { operation: "search", input: query, privateData: true },
+        {},
+      );
       events.push(`model:${result.kind}`);
       return { outcome: "answered" };
     },
