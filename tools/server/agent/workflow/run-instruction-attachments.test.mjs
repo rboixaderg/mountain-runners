@@ -330,7 +330,7 @@ test("publishes nothing when the model only asks for the image rights", async (c
   assert.match(result.report, /origen/u);
   const worktreePath = topicWorktreePath(paths);
   assert.equal(existsSync(join(worktreePath, ".agent-attachments")), false);
-  assert.equal(await git(worktreePath, ["status", "--porcelain"]), "");
+  assert.equal(existsSync(worktreePath), false);
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
 });

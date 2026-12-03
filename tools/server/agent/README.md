@@ -50,7 +50,9 @@ amb Pi, Podman i GitHub.
    escriptura al worktree del tema. El servei comprova amb regles deterministes
    l'autorització del [merge](#merge) i de l'enviament d'una [cerca](#cerca-web).
    Un clic d'un botó no obre cap torn: el servei resol l'acció i respon, i el
-   text lliure no autoritza cap merge.
+   text lliure no autoritza cap merge. Si el torn respon sense canvis ni commits
+   pendents, sense branca i sense PR vinculada, el servei elimina el worktree.
+   El torn següent el crea de nou al mateix camí des de l'`origin/main` actual.
 3. Si hi ha canvis o commits pendents, el servei en fa un commit, sincronitza la
    branca amb `main` i executa al sandbox l'ordre que tria
    `checkCommandForPaths` (`policy/development.mjs`). Executa

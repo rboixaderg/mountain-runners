@@ -20,6 +20,7 @@ import {
   changedPathsAgainstMain,
   ensureSessionWorktree,
   findSessionWorktree,
+  removeIdleSessionWorktree,
   headCommit,
   listChangedPaths,
   listWorkingTreeChanges,
@@ -1447,6 +1448,23 @@ export function createInstructionRunner({
     turn.answer = personAnswer(modelTurn, resumedResearch);
     discardStagedAttachments(turn, worktree);
     if (!(await hasWorkToPublish(worktree, { signal }))) {
+      try {
+        if (
+          topicJobs.bindingOf(request.sessionKey) === null &&
+          continuedPullRequest === undefined &&
+          (await removeIdleSessionWorktree(worktree, {
+            repositoryPath,
+            signal,
+          }))
+        ) {
+          logger("idle_worktree_removed", turn.worktreeName);
+        }
+      } catch (error) {
+        logger(
+          "idle_worktree_removal_failed",
+          error instanceof Error ? error.name : "unknown",
+        );
+      }
       return answerWithoutChanges(turn.answer);
     }
 

@@ -89,10 +89,7 @@ test("a question with web research is a writable turn that reports sources", asy
     { operation: "read", input: "https://example.test/route" },
   ]);
   assert.equal(review.isTainted(jobId), true);
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
 });
@@ -551,11 +548,7 @@ test("runs a continuation without pending work as a writable topic turn", async 
   assert.equal(result.report, "Aquest tema no té feina pendent.");
   assert.equal(modelContexts.length, 1, "the message reaches the session");
   assert.equal(github.pushes.length, 0, "a consultation publishes nothing");
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-    "a consultation creates no branch",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
 });
 
 test("publishes the answer of a continuation on a clean topic that asked a question", async (context) => {
@@ -593,6 +586,69 @@ test("publishes the answer of a continuation on a clean topic that asked a quest
     "the answer to the question keeps the writable turn",
   );
   assert.equal(github.pulls.length, 1);
+});
+
+test("removes an idle worktree and recreates it for the next turn", async (context) => {
+  const paths = await fixture(context);
+  const seen = [];
+  const events = [];
+  const runner = createTestProjectRunner({
+    config: configFor(paths),
+    github: publicationGithub(),
+    logger: (...event) => events.push(event),
+    runModel: async ({ worktreePath }) => {
+      assert.equal(existsSync(worktreePath), true);
+      seen.push(worktreePath);
+      return { text: "Resposta." };
+    },
+    runChecks: async () => assert.fail("checks must not run"),
+  });
+
+  const first = await runner(request());
+  assert.equal(first.outcome, "answered");
+  assert.equal(first.report, "Resposta.");
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
+  assert.equal(
+    (await git(paths.repository, ["worktree", "list", "--porcelain"])).includes(
+      topicWorktreePath(paths),
+    ),
+    false,
+  );
+  const second = await runner(request({ updateIdentifier: 1002 }));
+  assert.equal(second.outcome, "answered");
+  assert.equal(second.report, "Resposta.");
+  assert.deepEqual(seen, [topicWorktreePath(paths), topicWorktreePath(paths)]);
+  assert.deepEqual(
+    events.filter(([name]) => name === "idle_worktree_removed"),
+    [
+      ["idle_worktree_removed", basename(topicWorktreePath(paths))],
+      ["idle_worktree_removed", basename(topicWorktreePath(paths))],
+    ],
+  );
+});
+
+test("answers normally when Git refuses to remove the idle worktree", async (context) => {
+  const paths = await fixture(context);
+  const events = [];
+  const runner = createTestProjectRunner({
+    config: configFor(paths),
+    github: publicationGithub(),
+    logger: (...event) => events.push(event),
+    runModel: async ({ worktreePath }) => {
+      await git(paths.repository, ["worktree", "lock", worktreePath]);
+      return { text: "Resposta." };
+    },
+    runChecks: async () => assert.fail("checks must not run"),
+  });
+
+  const result = await runner(request());
+  assert.equal(result.outcome, "answered");
+  assert.equal(result.report, "Resposta.");
+  assert.equal(existsSync(topicWorktreePath(paths)), true);
+  assert.deepEqual(
+    events.filter(([name]) => name === "idle_worktree_removal_failed"),
+    [["idle_worktree_removal_failed", "Error"]],
+  );
 });
 
 test("keeps one worktree per topic so the Pi session continues", async (context) => {
@@ -929,11 +985,7 @@ test("answers an unclear message with one writable topic turn", async (context) 
   );
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-    "a consultation turn creates no branch",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
 });
 
 test("falls back to the fixed clarification text when the turn answers nothing", async (context) => {
