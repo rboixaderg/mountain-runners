@@ -84,7 +84,7 @@ test("a question with web research is a writable turn that reports sources", asy
     result.report,
     "Resposta contrastada.\n\nFonts:\n- Pàgina llegida: https://example.test/route (paràmetres omesos)",
   );
-  assert.equal(preparations, 1);
+  assert.equal(preparations, 0);
   assert.deepEqual(operations, [
     { operation: "read", input: "https://example.test/route" },
   ]);
@@ -433,7 +433,7 @@ test("/merge on a finished topic keeps its own path", async (context) => {
   assert.equal(fixtureState.calls.model, 0);
 });
 
-test("prepares dependencies before the model for an implementation", async (context) => {
+test("starts the model without preparing dependencies for an implementation", async (context) => {
   const paths = await fixture(context);
   const calls = [];
   const runner = createTestProjectRunner({
@@ -452,12 +452,11 @@ test("prepares dependencies before the model for an implementation", async (cont
   assert.equal(result.outcome, "answered");
   assert.deepEqual(
     calls.map((call) => call.kind),
-    ["prepare", "model"],
+    ["model"],
   );
-  assert.match(calls[0].command.join(" "), /pnpm install --offline/u);
 });
 
-test("prepares a writable environment for a question", async (context) => {
+test("starts a question without preparing dependencies", async (context) => {
   const paths = await fixture(context);
   let prepared = false;
   const runner = createTestProjectRunner({
@@ -472,7 +471,7 @@ test("prepares a writable environment for a question", async (context) => {
     },
   });
   assert.equal((await runner(request())).outcome, "answered");
-  assert.equal(prepared, true);
+  assert.equal(prepared, false);
 });
 
 test("publishes a change made while answering a question", async (context) => {
@@ -493,39 +492,6 @@ test("publishes a change made while answering a question", async (context) => {
   assert.equal(result.outcome, "pull_request_created");
   assert.equal(github.pushes.length, 1);
   assert.equal(github.pulls.length, 1);
-});
-
-test("does not start the model when offline preparation fails", async (context) => {
-  const paths = await fixture(context);
-  const github = publicationGithub();
-  let modelStarted = false;
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github,
-    executeSandbox: async () => ({ exitCode: 1, timedOut: false }),
-    executeAgent: async () => {
-      modelStarted = true;
-      return { text: "unexpected" };
-    },
-  });
-  const result = await runner(request());
-  assert.equal(result.outcome, "failed");
-  assert.equal(result.report, instructionReports.preparationFailed);
-  assert.equal(modelStarted, false);
-  assert.deepEqual(github.pushes, []);
-});
-
-test("reports a timed-out preparation without starting the model", async (context) => {
-  const paths = await fixture(context);
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github: publicationGithub(),
-    executeSandbox: async () => ({ exitCode: -1, timedOut: true }),
-    executeAgent: async () => assert.fail("model must not run"),
-  });
-  const result = await runner(request());
-  assert.equal(result.outcome, "failed");
-  assert.equal(result.report, instructionReports.modelTimedOut);
 });
 
 test("runs a continuation without pending work as a writable topic turn", async (context) => {

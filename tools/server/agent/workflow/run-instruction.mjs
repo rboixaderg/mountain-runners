@@ -99,11 +99,6 @@ const uncertainReasons = new Set([
   instructionReportKeys.publicationUncertain,
 ]);
 
-// The offline preparation cannot read a manifest or lockfile that holds
-// conflict markers.
-const dependencyManifestPattern =
-  /(?:^|\/)(?:package\.json|pnpm-[^/]+\.yaml)$/u;
-
 function failureReport(reason) {
   return { report: instructionReports[reason], reason };
 }
@@ -318,7 +313,6 @@ export function createInstructionRunner({
     }
 
     let finalImages = preparedImages;
-    let scaledInSandbox = false;
     if (preparedImages.some(needsDownscale)) {
       const scaled = await scaleAttachments({
         images: preparedImages,
@@ -337,7 +331,6 @@ export function createInstructionRunner({
         return { report: attachmentRefusalReport(scaled.refusal) };
       }
       finalImages = scaled.images;
-      scaledInSandbox = true;
     }
 
     const newNames = [];
@@ -379,7 +372,6 @@ export function createInstructionRunner({
     return {
       attachments: stored,
       images,
-      scaledInSandbox,
       instruction: `${instruction}\n\n${buildAttachmentsInstruction({
         attachments: stored,
         newNames,
@@ -515,11 +507,6 @@ export function createInstructionRunner({
         }),
         images: [],
         attachments: [],
-        // The merge may bring a new lockfile: the turn prepares the
-        // dependencies again unless a conflicted manifest makes that fail.
-        worktreePrepared: paths.some((path) =>
-          dependencyManifestPattern.test(path),
-        ),
         topicState,
         // The conflict turn is internal: it must not consume the service notes
         // that belong to the next turn of the person.
@@ -531,7 +518,6 @@ export function createInstructionRunner({
       if (
         resolution.timedOut ||
         resolution.aborted ||
-        resolution.preparationFailed ||
         resolution.errorMessage
       ) {
         return unresolved;
@@ -1100,7 +1086,6 @@ export function createInstructionRunner({
       instruction,
       attachments: [],
       images: [],
-      worktreePrepared: false,
     };
     if (turn.publishReviewed) {
       return withoutAttachments;
@@ -1129,7 +1114,6 @@ export function createInstructionRunner({
       instruction: applied.instruction,
       attachments: applied.attachments,
       images: applied.images,
-      worktreePrepared: applied.scaledInSandbox === true,
     };
   }
 
@@ -1169,7 +1153,6 @@ export function createInstructionRunner({
         instruction: input.instruction,
         images: input.images,
         attachments: input.attachments,
-        worktreePrepared: input.worktreePrepared,
         webResearch: webTurn?.tool,
         topicState,
         claimServiceNotes,
@@ -1196,9 +1179,6 @@ export function createInstructionRunner({
         report:
           "La cerca espera la teva confirmació. No he publicat cap canvi.",
       };
-    }
-    if (modelResult.preparationFailed) {
-      return failedResult(instructionReportKeys.preparationFailed);
     }
     if (modelResult.timedOut) {
       logger("execution_timed_out", turn.worktreeName);

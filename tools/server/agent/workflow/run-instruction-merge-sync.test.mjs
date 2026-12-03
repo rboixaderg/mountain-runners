@@ -424,15 +424,10 @@ test("merge synchronization keeps the local merge beside a nested repository", a
 test("merge synchronization hands the conflict question over as the model's reply", async (context) => {
   const { paths, runner, turn, target } = await boundTopic(context);
   await advanceMain(paths, "topic.txt", "main\n");
-  const prepared = [];
-  turn.model = async ({ worktreePrepared }) => {
-    prepared.push(worktreePrepared);
-    return { text: "Quina versió vols conservar?" };
-  };
+  turn.model = async () => ({ text: "Quina versió vols conservar?" });
   const result = await runner.synchronizeForMerge(mergeRequest(), target);
   assert.equal(result.report, "Quina versió vols conservar?");
   assert.equal(result.modelAnswer, true);
-  assert.deepEqual(prepared, [false]);
   await assertRestored(paths, target.commit);
 });
 
