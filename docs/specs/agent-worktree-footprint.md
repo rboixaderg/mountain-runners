@@ -2,9 +2,10 @@
 
 ## Estat
 
-Pendent. Incident d'origen: el 3 de desembre de 2026 el volum de treball de
-l'agent privat (11 GiB) es va omplir i una consulta va fallar amb
-`ERR_PNPM_ENOSPC` durant la preparació del sandbox.
+En curs a la [PR #359](https://github.com/rboixaderg/mountain-runners/pull/359).
+Incident d'origen: el 3 de desembre de 2026 el volum de treball de l'agent
+privat (11 GiB) es va omplir i una consulta va fallar amb `ERR_PNPM_ENOSPC`
+durant la preparació del sandbox.
 
 ## Objectiu
 
@@ -47,10 +48,10 @@ fusionar en qualsevol ordre.
 
 ## Tasques, Entregues I Seguiment
 
-| Tasca | Estat   | Dependències | Resultat verificable                                   | PR  |
-| ----- | ------- | ------------ | ------------------------------------------------------ | --- |
-| T1    | Pendent | Cap          | Un torn sense feina elimina el seu worktree            | —   |
-| T2    | Pendent | Cap          | El model instal·la les dependències només quan les usa | —   |
+| Tasca | Estat   | Dependències | Resultat verificable                                   | PR                                                              |
+| ----- | ------- | ------------ | ------------------------------------------------------ | --------------------------------------------------------------- |
+| T1    | En curs | Cap          | Un torn sense feina elimina el seu worktree            | [#359](https://github.com/rboixaderg/mountain-runners/pull/359) |
+| T2    | En curs | Cap          | El model instal·la les dependències només quan les usa | [#359](https://github.com/rboixaderg/mountain-runners/pull/359) |
 
 Les dues tasques s'entreguen en una sola PR: totes dues corregeixen el mateix
 incident i són petites.
