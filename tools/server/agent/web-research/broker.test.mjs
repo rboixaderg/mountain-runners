@@ -77,7 +77,7 @@ function page(body, contentType = "text/html") {
   );
 }
 
-test("sends an unflagged public query without confirmation and offers a flagged one", async () => {
+test("sends an unflagged public query without confirmation and offers a flagged or unmarked one", async () => {
   const calls = [];
   const broker = createWebResearch({
     ...config,
@@ -90,10 +90,6 @@ test("sends an unflagged public query without confirmation and offers a flagged 
   });
   const state = context();
   assert.deepEqual(
-    await broker({ operation: "search", input: "ultra pirineu 2026" }, state),
-    { kind: "result", data: { trust: "untrusted", snippets: [] }, sources: [] },
-  );
-  assert.deepEqual(
     await broker(
       { operation: "search", input: "ultra pirineu 2026", privateData: false },
       state,
@@ -101,6 +97,18 @@ test("sends an unflagged public query without confirmation and offers a flagged 
     { kind: "result", data: { trust: "untrusted", snippets: [] }, sources: [] },
   );
   assert.deepEqual(state.offers, []);
+  assert.deepEqual(
+    await broker({ operation: "search", input: "ultra pirineu 2027" }, state),
+    pending,
+  );
+  assert.deepEqual(state.offers, [
+    {
+      operation: "search",
+      destination: "https://api.search.brave.com",
+      input: "ultra pirineu 2027",
+    },
+  ]);
+  state.offers.length = 0;
   assert.deepEqual(
     await broker(
       { operation: "search", input: "member name race", privateData: true },
@@ -122,7 +130,7 @@ test("sends an unflagged public query without confirmation and offers a flagged 
     ),
     unavailable,
   );
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
 });
 
 test("only exact public queries or a consumed matching approval reach Brave when the request is flagged", async () => {
@@ -344,6 +352,92 @@ test("a resumed private read does not disclose its redirect target without confi
     input: "https://other.example/secret-path?token=abc",
   });
   assert.deepEqual(events, ["dns:example.com.", "dns:example.com.", "connect"]);
+});
+
+test("an unflagged read goes directly only to a trusted URL, and its redirects follow", async (testContext) => {
+  const events = network(testContext, [
+    Buffer.from(
+      "HTTP/1.1 302 Found\r\nLocation: https://other.example/race\r\nContent-Length: 0\r\n\r\n",
+    ),
+    page("race day"),
+  ]);
+  const broker = createWebResearch(config);
+  const state = context();
+  const trusted = { ...state, trustedUrls: ["https://example.com/race"] };
+  const result = await broker(
+    {
+      operation: "read",
+      input: "https://example.com/race",
+      privateData: false,
+    },
+    trusted,
+  );
+  assert.equal(result.kind, "result");
+  assert.equal(result.data.text, "race day");
+  assert.deepEqual(result.sources, [
+    { kind: "page", url: "https://other.example/race" },
+  ]);
+  assert.deepEqual(state.offers, []);
+  assert.deepEqual(events, [
+    "dns:example.com.",
+    "dns:example.com.",
+    "connect",
+    "dns:other.example.",
+    "dns:other.example.",
+    "connect",
+  ]);
+});
+
+test("an unflagged read of a URL the model chose asks before any DNS lookup", async (testContext) => {
+  const events = network(testContext, []);
+  const broker = createWebResearch(config);
+  const state = context();
+  assert.deepEqual(
+    await broker(
+      {
+        operation: "read",
+        input: "https://attacker.example/?q=member%20name",
+        privateData: false,
+      },
+      { ...state, trustedUrls: ["https://example.com/race"] },
+    ),
+    pending,
+  );
+  assert.deepEqual(state.offers, [
+    {
+      operation: "read",
+      destination: "DNS: configured resolver; HTTP: https://attacker.example",
+      input: "https://attacker.example/?q=member%20name",
+    },
+  ]);
+  assert.deepEqual(events, []);
+});
+
+test("a trusted URL never sends a detected secret, and a flagged trusted URL still asks", async (testContext) => {
+  const events = network(testContext, []);
+  const broker = createWebResearch(config);
+  const state = context();
+  const secretUrl = "https://example.com/?q=synthetic-private";
+  assert.deepEqual(
+    await broker(
+      { operation: "read", input: secretUrl, privateData: false },
+      { ...state, trustedUrls: [secretUrl] },
+    ),
+    unavailable,
+  );
+  assert.deepEqual(
+    await broker(
+      {
+        operation: "read",
+        input: "https://example.com/race",
+        privateData: true,
+      },
+      { ...state, trustedUrls: ["https://example.com/race"] },
+    ),
+    pending,
+  );
+  assert.equal(state.offers.length, 1);
+  assert.deepEqual(events, []);
 });
 
 test("IP disclosures omit DNS and rejected or secret redirects never resolve", async (testContext) => {

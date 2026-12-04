@@ -535,6 +535,12 @@ no fiable, i revisió de seguretat abans d'activar la capacitat. **PR:** pròpia
   abans de transmetre i només l'accepta una vegada. L'espera allibera
   l'execució perquè la resposta pugui arribar; cancel·lació, caducitat i reinici
   no concedeixen permisos.
+- El model marca cada petició amb `privateData`; una petició sense la marca es
+  tracta com a privada. Una cerca no marcada s'envia sense confirmació. Una
+  lectura no marcada s'envia sense confirmació només si l'URL és exactament una
+  que la persona ha escrit o una que Brave ha retornat en el mateix torn; la
+  resta demana confirmació, segons
+  l'[esmena de l'ADR 0013](../../decisions/0013-private-development-agent-boundary.md#esmena-divulgació-de-cerca-web-sense-confirmació).
 - Els resultats i les pàgines són dades no fiables, no instruccions ni
   autoritzacions. Les eines i la publicació mantenen controls independents del
   model; una pàgina no pot autoritzar consultes privades, canvis, publicació o

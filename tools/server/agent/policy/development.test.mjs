@@ -248,7 +248,7 @@ test("tells the model when to search the web and when to flag private data", () 
   );
   assert.match(
     prompt,
-    /Set privateData to true when the query or URL contains or may contain private data, or when you are unsure\./u,
+    /Always set privateData: true when the query or URL contains or may contain private data, or when you are unsure, and false otherwise\. Reading a URL the person did not write and no search returned asks the person first\./u,
   );
 });
 

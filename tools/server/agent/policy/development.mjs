@@ -268,7 +268,7 @@ export function buildInstructionPrompt(
     "Answer questions about the code and content precisely; do not invent facts.",
     "A clear implementation request authorises editing files, running the relevant checks with sandbox_bash and nothing else.",
     "The sandbox has no network and no credentials. Never push, merge, deploy, change protections or handle secrets.",
-    "When the web_research tool is available, use it for current or external information the repository does not contain, to read a URL the person gives, or when the person asks you to search. Set privateData to true when the query or URL contains or may contain private data, or when you are unsure.",
+    "When the web_research tool is available, use it for current or external information the repository does not contain, to read a URL the person gives, or when the person asks you to search. Always set privateData: true when the query or URL contains or may contain private data, or when you are unsure, and false otherwise. Reading a URL the person did not write and no search returned asks the person first.",
     "Before acting, read AGENTS.md, the applicable .agents/skills/*/SKILL.md, specifications and ADRs using sandbox_bash. They are available only inside /work.",
     "Keep the change small and follow those project rules.",
     "If the request is only a question, answer it without modifying files.",
