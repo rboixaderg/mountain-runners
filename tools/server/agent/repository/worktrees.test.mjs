@@ -23,6 +23,7 @@ import {
   listWorkingTreeChanges,
   NestedRepositoryError,
   recordPublication,
+  removeIdleSessionWorktree,
   synchronizeWithMain,
 } from "./worktrees.mjs";
 import { runGit } from "./trusted-git.mjs";
@@ -40,6 +41,31 @@ async function repositoryFixture(context) {
 
   return { directory, origin, repository, worktreeRoot };
 }
+
+test("idle removal preserves changed, branched and detached committed worktrees", async (context) => {
+  const { repository, worktreeRoot } = await repositoryFixture(context);
+  for (const kind of ["changed", "branched", "committed"]) {
+    const worktree = await ensureSessionWorktree({
+      repositoryPath: repository,
+      worktreeRoot,
+      name: `topic-${kind}`,
+    });
+    if (kind === "branched") {
+      await createBranch({ worktree, branch: "feat/idle-preserved" });
+    } else {
+      writeFileSync(join(worktree.path, "pending.txt"), "work\n");
+      if (kind === "committed") {
+        await git(worktree.path, ["add", "pending.txt"]);
+        await git(worktree.path, ["commit", "-m", "feat: pending"]);
+      }
+    }
+    assert.equal(
+      await removeIdleSessionWorktree(worktree, { repositoryPath: repository }),
+      false,
+    );
+    assert.equal(existsSync(worktree.path), true);
+  }
+});
 
 test("reports conflicted paths and aborts without changing the topic commit", async (context) => {
   const { origin, repository, worktreeRoot } = await repositoryFixture(context);

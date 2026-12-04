@@ -49,25 +49,6 @@ export function createProjectRunner({
   executeSandbox = runSandboxedCommand,
   executeAgent = runAgent,
   runModel = async (context) => {
-    if (!context.worktreePrepared) {
-      const preparation = await executeSandbox({
-        image: config.model.sandboxImage,
-        workspacePath: context.worktreePath,
-        worktreeRoot: config.paths.worktrees,
-        command: ["bash", "-lc", sandboxPrepareCommand],
-        limits: config.limits,
-        sessionIdentifier: context.sandboxIdentifier,
-        timeoutMilliseconds: config.limits.executionTimeoutMs,
-        signal: context.signal,
-      });
-      context.signal?.throwIfAborted();
-      if (preparation.timedOut) {
-        return { timedOut: true };
-      }
-      if (preparation.exitCode !== 0) {
-        return { preparationFailed: true };
-      }
-    }
     // The turn starts inside the runtime, after the profile is ready and right
     // before Pi receives the prompt: the message is built there with the effects
     // of the topic, and a preparation that failed keeps them undelivered.
@@ -84,8 +65,7 @@ export function createProjectRunner({
     });
   },
   // Reading the pixels of an untrusted image happens only inside the sandbox.
-  // The command installs the offline dependencies first, so the runtime turn
-  // that follows does not repeat the preparation.
+  // The command installs the offline dependencies first.
   scaleAttachments = ({ images, worktreePath, sandboxIdentifier, signal }) =>
     scaleImageAttachments({
       images,

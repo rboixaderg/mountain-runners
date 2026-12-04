@@ -892,29 +892,6 @@ test("markers removed without the explicit resolved line stop on the model quest
   assert.deepEqual(github.pushes, []);
 });
 
-for (const [path, expected] of [
-  ["README.md", false],
-  ["package.json", true],
-]) {
-  test(`the conflict turn on ${path} ${expected ? "skips" : "repeats"} the preparation`, async (context) => {
-    const paths = await fixture(context);
-    const prepared = [];
-    const runner = createTestProjectRunner({
-      config: configFor(paths),
-      github: publicationGithub(),
-      runModel: async ({ worktreePath, worktreePrepared }) => {
-        prepared.push(worktreePrepared);
-        if (prepared.length === 2) return { text: "Quina versió?" };
-        writeFileSync(join(worktreePath, path), "topic change\n");
-        await advanceMain(paths, path, "main change\n");
-        return { text: "SUMMARY: feat(tools): add synthetic change" };
-      },
-    });
-    await runner(request());
-    assert.equal(prepared[1], expected);
-  });
-}
-
 test("a resolved merge ignores the whitespace main brings", async (context) => {
   const paths = await fixture(context);
   const github = publicationGithub();
