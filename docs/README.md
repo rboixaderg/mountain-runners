@@ -83,6 +83,8 @@ Aquest mapa enllaça els documents i no repeteix aquestes regles.
     de seguretat i errors, i simplificació de l'agent privat.
   - [`agent-sync-before-merge.md`](specs/agent-sync-before-merge.md):
     sincronització de la branca i nova revisió de la preview abans del merge.
+  - [`agent-worktree-footprint.md`](specs/agent-worktree-footprint.md): espai
+    dels worktrees de l'agent i instal·lació diferida de les dependències.
   - [`docs-governance.md`](specs/docs-governance.md): govern de la documentació i
     de les skills.
   - [`legacy-url-redirects.md`](specs/legacy-url-redirects.md): redireccions

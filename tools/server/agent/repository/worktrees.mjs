@@ -183,6 +183,33 @@ export async function findSessionWorktree({
   return registeredWorktree(repositoryPath, worktreePath);
 }
 
+export async function removeIdleSessionWorktree(
+  worktree,
+  { repositoryPath, signal } = {},
+) {
+  if (
+    (await listChangedPaths(worktree, { signal })).length !== 0 ||
+    (await hasUnpublishedCommit(worktree, { signal })) ||
+    (await currentBranch(worktree, { signal })) !== null
+  ) {
+    return false;
+  }
+  // hasUnpublishedCommit treats detached HEAD as having no publication branch;
+  // still protect detached commits that are not reachable from main.
+  const count = await runGit(
+    worktree,
+    ["rev-list", "--count", "origin/main..HEAD"],
+    { signal },
+  );
+  if (count.trim() !== "0") return false;
+  await runGit(
+    primaryRepository(repositoryPath),
+    ["worktree", "remove", "--", worktree.path],
+    { signal },
+  );
+  return true;
+}
+
 export async function listChangedPaths(worktree, { signal } = {}) {
   const output = await runGit(
     worktree,
