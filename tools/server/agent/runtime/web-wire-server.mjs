@@ -52,7 +52,8 @@ export function serveWebResearch(pipe, webResearch, signal) {
       request === null ||
       typeof request !== "object" ||
       Array.isArray(request) ||
-      Object.keys(request).sort().join(",") !== "input,operation" ||
+      Object.keys(request).sort().join(",") !== "input,operation,privateData" ||
+      typeof request.privateData !== "boolean" ||
       !["search", "read"].includes(request.operation) ||
       typeof request.input !== "string" ||
       request.input.length === 0 ||

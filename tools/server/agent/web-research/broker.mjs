@@ -160,13 +160,15 @@ export function createWebResearch({
 
   return async function webResearch(operationRequest, context) {
     try {
-      const { operation, input } = operationRequest;
+      // A missing flag fails closed; the Pi channel always sends one.
+      const { operation, input, privateData = true } = operationRequest;
       const {
         signal,
         offerDisclosure,
         approvedRequest,
         recordSource,
         privateIdentifiers,
+        trustedUrls = [],
       } = context;
       const forbidden = (value) =>
         containsSecret(value, secrets, privateIdentifiers);
@@ -174,14 +176,33 @@ export function createWebResearch({
         (signal !== undefined && !(signal instanceof AbortSignal)) ||
         signal?.aborted ||
         typeof input !== "string" ||
+        typeof privateData !== "boolean" ||
+        !Array.isArray(trustedUrls) ||
         forbidden(input) ||
         typeof recordSource !== "function" ||
         typeof offerDisclosure !== "function"
       )
         return failure();
-      const admit = (request, isPublic) => {
+      // Requests the model marks as carrying private data, or as doubtful,
+      // need an exact listed value or a confirmation. An unflagged search goes
+      // to Brave directly. An unflagged read goes directly only to a URL the
+      // service trusts for this turn (written by the person or returned by
+      // Brave), so injected text cannot make the model send data to a host it
+      // picks. Detected secrets and identifiers are refused in every case.
+      // Resuming an approval keeps every later hop, such as a redirect, private.
+      const isPrivate = privateData || approvedRequest !== undefined;
+      const trusted = new Set(
+        trustedUrls.flatMap((url) => {
+          try {
+            return [preparePublicDestination(url, exclusions).url];
+          } catch {
+            return [];
+          }
+        }),
+      );
+      const admit = (request, allowed) => {
         if (forbidden(request.input)) return false;
-        if (isPublic) return true;
+        if (allowed) return true;
         if (
           approvedRequest &&
           typeof approvedRequest === "object" &&
@@ -212,7 +233,8 @@ export function createWebResearch({
         )
           return failure();
         const request = { operation, destination: BRAVE_DESTINATION, input };
-        if (!admit(request, queries.has(input))) return await offer(request);
+        if (!admit(request, queries.has(input) || !isPrivate))
+          return await offer(request);
         const snippets = await searchBrave({
           query: input,
           subscriptionToken,
@@ -237,6 +259,7 @@ export function createWebResearch({
       }
       if (operation === "read") {
         let blockedRequest;
+        let redirected = false;
         const result = await navigatePublicPage({
           url: input,
           exclusions,
@@ -248,7 +271,13 @@ export function createWebResearch({
               ? `HTTP: ${origin}`
               : `DNS: ${dnsRecipient}; HTTP: ${origin}`;
             const request = { operation, destination, input: url };
-            if (admit(request, urls.has(url))) return true;
+            // The first hop of an unflagged read must be trusted; later hops
+            // are chosen by that site, not by the model.
+            const firstHop = !redirected;
+            redirected = true;
+            const allowed =
+              urls.has(url) || (!isPrivate && (!firstHop || trusted.has(url)));
+            if (admit(request, allowed)) return true;
             blockedRequest = request;
             return false;
           },

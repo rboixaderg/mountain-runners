@@ -44,7 +44,8 @@ apartats següents conserven l'historial i el detall dels controls acceptats.
   credencial arriba al sandbox, que no té xarxa.
 - **Cerca web.** El servei pot consultar Brave i llegir pàgines públiques fora
   del sandbox i aplica el control de divulgació abans de contactar cap destí.
-  Una feina que ha rebut recerca no fa push fins que una persona
+  Les cerques i les lectures d'URL de confiança que el model no marca com a
+  privades s'envien sense confirmació. Una feina que ha rebut recerca no fa push fins que una persona
   autoritzada n'aprova en privat el candidat exacte. Això no autoritza cap
   merge.
 - **Operació.** Aturar l'execució activa és de la persona operadora. El servei
@@ -76,6 +77,8 @@ Esmenada el 22 de novembre de 2026 amb el merge de la [PR #280](https://github.c
 Esmenada el 24 de novembre de 2026 amb la PR de la T25 de l'[especificació de correccions de l'agent](../specs/agent-audit-remediation.md). L'acceptació no activa cap permís.
 
 La persona mantenidora va acceptar el 24 de novembre de 2026 l'esmena de cerca web i revisió abans del push. En queda constància amb la PR de la T7 de l'[especificació de correccions de l'agent](../specs/agent-audit-remediation.md). L'acceptació no activa la cerca web.
+
+L'[esmena de divulgació de cerca web sense confirmació](#esmena-divulgació-de-cerca-web-sense-confirmació) s'accepta amb el merge de la [PR #358](https://github.com/rboixaderg/mountain-runners/pull/358). L'acceptació no activa la cerca web.
 
 ## Context
 
@@ -410,6 +413,32 @@ No activa cap permís.
 
 Les comprovacions i la revisió es fan abans d'activar la cerca. No canvien el
 merge ni el desplegament.
+
+## Esmena (divulgació de cerca web sense confirmació)
+
+Proposada a la [PR #358](https://github.com/rboixaderg/mountain-runners/pull/358);
+el merge de la PR l'accepta. Concreta qui decideix el dubte de l'esmena de cerca
+web i no activa cap permís.
+
+- **Marca del model.** Cada petició de cerca o lectura porta `privateData`. El
+  model la marca quan la consulta o l'URL conté o pot contenir dades privades, o
+  quan dubta. Una petició sense la marca es tracta com a privada.
+- **Sense confirmació.** Una cerca no marcada s'envia a Brave. Una lectura no
+  marcada només s'envia si l'URL és exactament una que la persona ha escrit en
+  la instrucció o una que Brave ha retornat en el mateix torn. Les redireccions
+  d'aquesta lectura les tria el lloc, no el model, i se segueixen amb les
+  mateixes exclusions.
+- **Amb confirmació.** Una petició marcada, o una lectura d'un altre URL, demana
+  confirmació com fins ara. Així un text injectat en un resultat no pot fer que
+  el model enviï dades a un destí que ell triï. Una aprovació represa tracta com
+  a privada cada redirecció posterior.
+- **Sense canvis.** Els secrets i els identificadors detectats es refusen
+  sempre. Les exclusions de producció i de xarxes internes i la revisió privada
+  abans del push es mantenen.
+
+Risc acceptat: el model pot no marcar una consulta de cerca que conté dades
+privades, i Brave la rep. La revisió abans del push no recupera aquesta
+divulgació.
 
 ## Esmena (confirmació amb botons de Telegram)
 
