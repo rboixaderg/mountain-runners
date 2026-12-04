@@ -5,6 +5,11 @@ import { posix } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { attachmentMegabytes } from "telegram-pi-bridge/telegram";
 import { attachmentRefusalReasons } from "../attachments/refusals.mjs";
+import { sandboxPrepareCommand } from "../sandbox/arguments.mjs";
+export {
+  dependencyMarkerPath,
+  sandboxPrepareCommand,
+} from "../sandbox/arguments.mjs";
 
 // The three notices a club member reads from the service (T8.9). They are plain
 // words: no pull request, branch, commit or check, and none asks the person to
@@ -149,29 +154,6 @@ const infrastructureRoots = [
 ];
 const infrastructureFileName =
   /^(?:package\.json|tsconfig.*\.json)$|\.config\./u;
-// The marker lives inside `node_modules/`, which Git ignores, so the worktree
-// stays clean. It records the digest of the pnpm version, the lockfile, the
-// workspace file and every manifest outside `node_modules`. The install runs
-// again whenever one of them changes, and the marker is written only after a
-// successful install. The marker avoids repeated installs; it is not a trust
-// boundary: the model can write `node_modules` in the same worktree, as before.
-export const dependencyMarkerPath =
-  "node_modules/.mountain-agent-install-digest";
-const dependencyDigestCommand = [
-  "DEPENDENCY_DIGEST=$({",
-  `printf 'pnpm@%s\\n' "$PNPM_VERSION";`,
-  "sha256sum pnpm-lock.yaml pnpm-workspace.yaml;",
-  "find . \\( -name node_modules -o -path './.*' \\) -prune -o -name package.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum;",
-  "} | sha256sum)",
-].join(" ");
-export const sandboxPrepareCommand = [
-  "export HOME=/tmp npm_config_manage_package_manager_versions=false",
-  "PNPM_VERSION=$(pnpm --version)",
-  `test "$(node -p 'require("./package.json").packageManager')" = "pnpm@$PNPM_VERSION"`,
-  dependencyDigestCommand,
-  `if [ "$(cat '${dependencyMarkerPath}' 2>/dev/null)" != "$DEPENDENCY_DIGEST" ]; then rm -f '${dependencyMarkerPath}' && pnpm install --offline --frozen-lockfile --store-dir /opt/mountain-agent/store && printf '%s\\n' "$DEPENDENCY_DIGEST" > '${dependencyMarkerPath}'; fi`,
-  "mkdir -p .agent-runtime-tmp",
-].join(" && ");
 export function sandboxCheckCommand(checkCommand) {
   return [
     sandboxPrepareCommand,
@@ -280,6 +262,7 @@ export function buildInstructionPrompt(
   const lines = [
     "You work on the Mountain Runners repository inside an isolated worktree.",
     "Use sandbox_bash for ALL reading, searching, editing and testing in /work. Git metadata is not mounted; the trusted service handles Git.",
+    "Dependencies install automatically on the first pnpm, npx or node command in sandbox_bash.",
     "Do not run pnpm check or pnpm check:local in sandbox_bash: the service runs them after your turn with a file inventory for the documentation check. Never change the check or Git configuration to work around this.",
     "For a change that only touches YAML or Markdown content, run `pnpm exec prettier --write <file>` on each file you touched and, only if needed, the one focused unit test of that content, for example its schema or publication test. Run `pnpm build` only when you add or change an editorial image, to check its weight limit. Do not run the whole Vitest suite or Playwright in sandbox_bash: the service runs the matching full gate after your turn.",
     "Answer questions about the code and content precisely; do not invent facts.",
@@ -491,7 +474,6 @@ export function buildConflictInstruction(
 }
 
 export const instructionReports = {
-  preparationFailed: failedMaintainerNotice,
   executionFailed: failedMaintainerNotice,
   // The pull request exists but the label that asks for its preview could not
   // be set. The service does not retry it on its own.

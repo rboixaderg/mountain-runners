@@ -251,8 +251,8 @@ process.stdin.once("data", () => {
     runChecks: async ({ worktreePath }) => {
       assert.equal(
         prepared,
-        true,
-        "dependencies must be prepared before the model",
+        false,
+        "dependencies must not be prepared before the model",
       );
       assert.equal(
         cleaned,

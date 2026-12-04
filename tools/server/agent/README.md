@@ -50,7 +50,9 @@ amb Pi, Podman i GitHub.
    escriptura al worktree del tema. El servei comprova amb regles deterministes
    l'autorització del [merge](#merge) i de l'enviament d'una [cerca](#cerca-web).
    Un clic d'un botó no obre cap torn: el servei resol l'acció i respon, i el
-   text lliure no autoritza cap merge.
+   text lliure no autoritza cap merge. Si el torn respon sense canvis ni commits
+   pendents, sense branca i sense PR vinculada, el servei elimina el worktree.
+   El torn següent el crea de nou al mateix camí des de l'`origin/main` actual.
 3. Si hi ha canvis o commits pendents, el servei en fa un commit, sincronitza la
    branca amb `main` i executa al sandbox l'ordre que tria
    `checkCommandForPaths` (`policy/development.mjs`). Executa
@@ -120,16 +122,18 @@ l'arrencada i la reconciliació les importen una vegada
   contenidor Podman sense root, `--network=none`, `--read-only`,
   `--cap-drop=ALL`, `--security-opt=no-new-privileges`, amb límits de CPU, memòria
   i processos. Les ordres del model munten el worktree a `/work`; les
-  comprovacions també reben un inventari de camins de només lectura. Abans del
-  model i de les comprovacions, el sandbox executa `pnpm install --offline` des
-  del magatzem de la imatge només si el digest de la versió de pnpm, de
-  `pnpm-lock.yaml`, de `pnpm-workspace.yaml` i de tots els `package.json` no
-  coincideix amb la marca `node_modules/.mountain-agent-install-digest`. La
-  marca és dins de `node_modules/`, que Git ignora, i el servei l'escriu només
-  després d'una instal·lació correcta. La marca evita instal·lacions repetides,
-  però no és una frontera de confiança: el model pot escriure `node_modules` al
-  mateix worktree, com abans. Cap
-  contenidor rep credencials ni metadades Git (`sandbox/arguments.mjs`). Amb
+  comprovacions també reben un inventari de camins de només lectura. El torn del
+  model no prepara les dependències per endavant: la primera ordre `pnpm`, `npx`
+  o `node` del model les prepara a l'arrel del worktree abans d'executar-se. Les
+  comprovacions i la reducció d'imatges també les preparen. La preparació
+  executa `pnpm install --offline` des del magatzem de la imatge només si el
+  digest de la versió de pnpm, de `pnpm-lock.yaml`, de `pnpm-workspace.yaml` i
+  de tots els `package.json` no coincideix amb la marca
+  `node_modules/.mountain-agent-install-digest`. La marca és dins de
+  `node_modules/`, que Git ignora, i el servei l'escriu només després d'una
+  instal·lació correcta. La marca evita instal·lacions repetides, però no és
+  una frontera de confiança: el model pot escriure `node_modules` al mateix
+  worktree, com abans. Cap contenidor rep credencials ni metadades Git (`sandbox/arguments.mjs`). Amb
   `--pull=never`, la imatge fixada ha de ser al magatzem local.
 - **Eines del model.** L'adaptador habilita `sandbox_bash` i `view_attachment`,
   i `web_research` quan hi ha un canal de recerca configurat. Pi no carrega

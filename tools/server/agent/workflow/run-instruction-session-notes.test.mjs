@@ -63,38 +63,10 @@ test("prepends the service events of the topic once", async (context) => {
   );
 });
 
-test("keeps the service events of a preparation that failed", async (context) => {
-  const paths = await fixture(context);
-  const notes = noteStore(context, paths);
-  notes.addNote({
-    sessionKey: topicSessionKey,
-    text: "Pull request creada: https://example.test/pull/200",
-  });
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github: publicationGithub(),
-    sessionNotes: notes,
-    executeSandbox: async () => ({ exitCode: 1, timedOut: false }),
-    executeAgent: async () => assert.fail("the model must not start"),
-  });
-
-  const result = await runner(request());
-
-  assert.equal(result.outcome, "failed");
-  assert.deepEqual(
-    notes.claim(topicSessionKey).map((note) => note.text),
-    [
-      "Pull request creada: https://example.test/pull/200",
-      instructionReports.preparationFailed,
-    ],
-    "a turn that never started returns its events",
-  );
-});
-
 // T8.7 review round 1: the operational sequences of the pilot, the note
 // lifecycle and the provenance of everything the session receives.
 
-test("keeps the service events when the sandbox preparation runs out of time", async (context) => {
+test("keeps the service events when the model runs out of time before the prompt", async (context) => {
   const paths = await fixture(context);
   const notes = noteStore(context, paths);
   notes.addNote({ sessionKey: topicSessionKey, text: "Efecte pendent." });
@@ -102,8 +74,7 @@ test("keeps the service events when the sandbox preparation runs out of time", a
     config: configFor(paths),
     github: publicationGithub(),
     sessionNotes: notes,
-    executeSandbox: async () => ({ exitCode: -1, timedOut: true }),
-    executeAgent: async () => assert.fail("the model must not start"),
+    executeAgent: async () => ({ text: "", timedOut: true }),
   });
 
   const result = await runner(request());

@@ -84,15 +84,12 @@ test("a question with web research is a writable turn that reports sources", asy
     result.report,
     "Resposta contrastada.\n\nFonts:\n- Pàgina llegida: https://example.test/route (paràmetres omesos)",
   );
-  assert.equal(preparations, 1);
+  assert.equal(preparations, 0);
   assert.deepEqual(operations, [
     { operation: "read", input: "https://example.test/route" },
   ]);
   assert.equal(review.isTainted(jobId), true);
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
 });
@@ -436,7 +433,7 @@ test("/merge on a finished topic keeps its own path", async (context) => {
   assert.equal(fixtureState.calls.model, 0);
 });
 
-test("prepares dependencies before the model for an implementation", async (context) => {
+test("starts the model without preparing dependencies for an implementation", async (context) => {
   const paths = await fixture(context);
   const calls = [];
   const runner = createTestProjectRunner({
@@ -455,12 +452,11 @@ test("prepares dependencies before the model for an implementation", async (cont
   assert.equal(result.outcome, "answered");
   assert.deepEqual(
     calls.map((call) => call.kind),
-    ["prepare", "model"],
+    ["model"],
   );
-  assert.match(calls[0].command.join(" "), /pnpm install --offline/u);
 });
 
-test("prepares a writable environment for a question", async (context) => {
+test("starts a question without preparing dependencies", async (context) => {
   const paths = await fixture(context);
   let prepared = false;
   const runner = createTestProjectRunner({
@@ -475,7 +471,7 @@ test("prepares a writable environment for a question", async (context) => {
     },
   });
   assert.equal((await runner(request())).outcome, "answered");
-  assert.equal(prepared, true);
+  assert.equal(prepared, false);
 });
 
 test("publishes a change made while answering a question", async (context) => {
@@ -498,39 +494,6 @@ test("publishes a change made while answering a question", async (context) => {
   assert.equal(github.pulls.length, 1);
 });
 
-test("does not start the model when offline preparation fails", async (context) => {
-  const paths = await fixture(context);
-  const github = publicationGithub();
-  let modelStarted = false;
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github,
-    executeSandbox: async () => ({ exitCode: 1, timedOut: false }),
-    executeAgent: async () => {
-      modelStarted = true;
-      return { text: "unexpected" };
-    },
-  });
-  const result = await runner(request());
-  assert.equal(result.outcome, "failed");
-  assert.equal(result.report, instructionReports.preparationFailed);
-  assert.equal(modelStarted, false);
-  assert.deepEqual(github.pushes, []);
-});
-
-test("reports a timed-out preparation without starting the model", async (context) => {
-  const paths = await fixture(context);
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github: publicationGithub(),
-    executeSandbox: async () => ({ exitCode: -1, timedOut: true }),
-    executeAgent: async () => assert.fail("model must not run"),
-  });
-  const result = await runner(request());
-  assert.equal(result.outcome, "failed");
-  assert.equal(result.report, instructionReports.modelTimedOut);
-});
-
 test("runs a continuation without pending work as a writable topic turn", async (context) => {
   const paths = await fixture(context);
   const github = publicationGithub();
@@ -551,11 +514,7 @@ test("runs a continuation without pending work as a writable topic turn", async 
   assert.equal(result.report, "Aquest tema no té feina pendent.");
   assert.equal(modelContexts.length, 1, "the message reaches the session");
   assert.equal(github.pushes.length, 0, "a consultation publishes nothing");
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-    "a consultation creates no branch",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
 });
 
 test("publishes the answer of a continuation on a clean topic that asked a question", async (context) => {
@@ -593,6 +552,69 @@ test("publishes the answer of a continuation on a clean topic that asked a quest
     "the answer to the question keeps the writable turn",
   );
   assert.equal(github.pulls.length, 1);
+});
+
+test("removes an idle worktree and recreates it for the next turn", async (context) => {
+  const paths = await fixture(context);
+  const seen = [];
+  const events = [];
+  const runner = createTestProjectRunner({
+    config: configFor(paths),
+    github: publicationGithub(),
+    logger: (...event) => events.push(event),
+    runModel: async ({ worktreePath }) => {
+      assert.equal(existsSync(worktreePath), true);
+      seen.push(worktreePath);
+      return { text: "Resposta." };
+    },
+    runChecks: async () => assert.fail("checks must not run"),
+  });
+
+  const first = await runner(request());
+  assert.equal(first.outcome, "answered");
+  assert.equal(first.report, "Resposta.");
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
+  assert.equal(
+    (await git(paths.repository, ["worktree", "list", "--porcelain"])).includes(
+      topicWorktreePath(paths),
+    ),
+    false,
+  );
+  const second = await runner(request({ updateIdentifier: 1002 }));
+  assert.equal(second.outcome, "answered");
+  assert.equal(second.report, "Resposta.");
+  assert.deepEqual(seen, [topicWorktreePath(paths), topicWorktreePath(paths)]);
+  assert.deepEqual(
+    events.filter(([name]) => name === "idle_worktree_removed"),
+    [
+      ["idle_worktree_removed", basename(topicWorktreePath(paths))],
+      ["idle_worktree_removed", basename(topicWorktreePath(paths))],
+    ],
+  );
+});
+
+test("answers normally when Git refuses to remove the idle worktree", async (context) => {
+  const paths = await fixture(context);
+  const events = [];
+  const runner = createTestProjectRunner({
+    config: configFor(paths),
+    github: publicationGithub(),
+    logger: (...event) => events.push(event),
+    runModel: async ({ worktreePath }) => {
+      await git(paths.repository, ["worktree", "lock", worktreePath]);
+      return { text: "Resposta." };
+    },
+    runChecks: async () => assert.fail("checks must not run"),
+  });
+
+  const result = await runner(request());
+  assert.equal(result.outcome, "answered");
+  assert.equal(result.report, "Resposta.");
+  assert.equal(existsSync(topicWorktreePath(paths)), true);
+  assert.deepEqual(
+    events.filter(([name]) => name === "idle_worktree_removal_failed"),
+    [["idle_worktree_removal_failed", "Error"]],
+  );
 });
 
 test("keeps one worktree per topic so the Pi session continues", async (context) => {
@@ -929,11 +951,7 @@ test("answers an unclear message with one writable topic turn", async (context) 
   );
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
-  assert.equal(
-    await git(topicWorktreePath(paths), ["branch", "--show-current"]),
-    "",
-    "a consultation turn creates no branch",
-  );
+  assert.equal(existsSync(topicWorktreePath(paths)), false);
 });
 
 test("falls back to the fixed clarification text when the turn answers nothing", async (context) => {
