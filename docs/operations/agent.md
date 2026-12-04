@@ -942,7 +942,11 @@ comprovacions i autoritzada l'activació per la persona mantenidora, configura
 també les exclusions de noms i xarxes, i `MOUNTAIN_AGENT_WEB_DNS_RECIPIENT` amb el
 nom del resolutor que es mostrarà als membres. Les variables de consultes i URL públiques de
 [`.env.example`](../../.env.example) són llistes JSON de valors exactes revisats.
-Si una llista queda buida, cada petició d'aquell tipus demana confirmació.
+Només afecten les peticions que necessiten confirmació: un valor de la llista
+s'envia sense preguntar. Les cerques no marcades com a privades i les lectures
+d'un URL que la persona ha escrit o que Brave ha retornat s'envien sense
+confirmació encara que les llistes quedin buides. El
+[README de l'agent](../../tools/server/agent/README.md) descriu el comportament.
 
 Brave rep només la consulta de cerca i la seva pròpia credencial. El resolutor
 rep el nom de domini; el lloc web rep l'URL de lectura, sense cookies ni

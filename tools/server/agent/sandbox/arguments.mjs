@@ -10,6 +10,24 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 
+export const dependencyMarkerPath =
+  "node_modules/.mountain-agent-install-digest";
+const dependencyDigestCommand = [
+  "DEPENDENCY_DIGEST=$({",
+  `printf 'pnpm@%s\\n' "$PNPM_VERSION";`,
+  "sha256sum pnpm-lock.yaml pnpm-workspace.yaml;",
+  "find . \\( -name node_modules -o -path './.*' \\) -prune -o -name package.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum;",
+  "} | sha256sum)",
+].join(" ");
+export const sandboxPrepareCommand = [
+  "export HOME=/tmp npm_config_manage_package_manager_versions=false",
+  "PNPM_VERSION=$(command pnpm --version)",
+  `test "$(command node -p 'require("./package.json").packageManager')" = "pnpm@$PNPM_VERSION"`,
+  dependencyDigestCommand,
+  `if [ "$(cat '${dependencyMarkerPath}' 2>/dev/null)" != "$DEPENDENCY_DIGEST" ]; then rm -f '${dependencyMarkerPath}' && command pnpm install --offline --frozen-lockfile --store-dir /opt/mountain-agent/store && printf '%s\\n' "$DEPENDENCY_DIGEST" > '${dependencyMarkerPath}'; fi`,
+  "mkdir -p .agent-runtime-tmp",
+].join(" && ");
+
 const latestTagPattern = /:latest$/u;
 
 export function buildModelCommand(command) {
@@ -20,7 +38,19 @@ export function buildModelCommand(command) {
     "TMPDIR=/work/.agent-runtime-tmp",
     "bash",
     "-lc",
-    command,
+    // The command starts in the worktree root. The preparation always runs
+    // there, in a subshell, even after the model changes directory.
+    [
+      "mkdir -p .agent-runtime-tmp || exit $?",
+      'MOUNTAIN_AGENT_ROOT="$PWD"; export MOUNTAIN_AGENT_ROOT',
+      `mountain_agent_prepare() { if [ "${"${MOUNTAIN_AGENT_PREPARED:-}"}" != yes ]; then (cd "$MOUNTAIN_AGENT_ROOT" && ${sandboxPrepareCommand}) || return $?; MOUNTAIN_AGENT_PREPARED=yes; fi; }`,
+      'pnpm() { mountain_agent_prepare || return $?; command pnpm "$@"; }',
+      'npx() { mountain_agent_prepare || return $?; command npx "$@"; }',
+      'node() { mountain_agent_prepare || return $?; command node "$@"; }',
+      // Exported functions reach bash children, but not xargs or other scripts.
+      "export -f mountain_agent_prepare pnpm npx node",
+      command,
+    ].join("\n"),
   ];
 }
 

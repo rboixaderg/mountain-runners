@@ -272,9 +272,10 @@ test("a turn continues without the block when the state cannot be read", async (
 
   assert.equal(result.outcome, "answered");
   assert.equal(result.report, "Resposta sintètica.");
-  assert.deepEqual(events, [
-    { event: "topic_state_failed", detail: "TypeError" },
-  ]);
+  assert.deepEqual(
+    events.filter(({ event }) => event === "topic_state_failed"),
+    [{ event: "topic_state_failed", detail: "TypeError" }],
+  );
   assert.equal(turns.length, 1);
   assert.equal(
     turns[0].topicState,

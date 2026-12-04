@@ -31,6 +31,15 @@ function withSources(answer, sources) {
     .join("\n\n");
 }
 
+// URLs written by the verified person. Trailing punctuation is dropped so a
+// link at the end of a sentence still matches the URL the model reads.
+export function personUrls(text) {
+  if (typeof text !== "string") return [];
+  return [...text.matchAll(/https?:\/\/[^\s<>"'`]+/giu)].map(([url]) =>
+    url.replace(/[).,;:!?»]+$/u, ""),
+  );
+}
+
 export function createTopicResearch({
   broker,
   telegram,
@@ -47,10 +56,12 @@ export function createTopicResearch({
     signal,
     approvedRequest,
     task,
+    trustedUrls = [],
   ) {
     const result = await broker(operation, {
       signal,
       approvedRequest,
+      trustedUrls,
       privateIdentifiers: [
         attribution.groupIdentifier,
         String(request.authorIdentifier),
@@ -108,6 +119,15 @@ export function createTopicResearch({
   return {
     turn(request, { worktreeName, signal, resumedResearch }) {
       const sources = [...(resumedResearch?.sources ?? [])];
+      // Only the person's own words and the results of unflagged searches in
+      // this turn are trusted; a resumed turn never trusts its continuation
+      // prompt, which carries untrusted web results.
+      const fromPerson = personUrls(
+        resumedResearch
+          ? resumedResearch.originalInstruction
+          : request.instruction,
+      );
+      const trustedSnippets = [];
       let waiting = false;
       return {
         async tool(operation, context) {
@@ -123,8 +143,19 @@ export function createTopicResearch({
             context.signal ?? signal,
             undefined,
             task,
+            [...fromPerson, ...trustedSnippets],
           );
           waiting = result.kind === "confirmation-required";
+          if (
+            result.kind === "result" &&
+            operation.operation === "search" &&
+            operation.privateData === false
+          )
+            trustedSnippets.push(
+              ...result.sources
+                .filter((source) => source.kind === "snippet")
+                .map((source) => source.url),
+            );
           sources.push(...result.sources);
           return result;
         },
