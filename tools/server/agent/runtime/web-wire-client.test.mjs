@@ -10,8 +10,8 @@ test("tool cancellation closes the channel and concurrent calls never reach the 
     import { requestWebResearch } from ${JSON.stringify(clientUrl)};
     const controller = new AbortController();
     process.stdin.once('data', () => controller.abort());
-    const first = requestWebResearch({operation:'search',input:'first'}, controller.signal);
-    const second = await requestWebResearch({operation:'read',input:'second'});
+    const first = requestWebResearch({operation:'search',input:'first',privateData:false}, controller.signal);
+    const second = await requestWebResearch({operation:'read',input:'second',privateData:false});
     const stopped = await first;
     process.stdout.write(JSON.stringify({second,stopped}));
   `;
@@ -33,7 +33,9 @@ test("tool cancellation closes the channel and concurrent calls never reach the 
   const [exitCode] = await once(child, "close");
   close();
   assert.equal(exitCode, 0);
-  assert.deepEqual(calls, [{ operation: "search", input: "first" }]);
+  assert.deepEqual(calls, [
+    { operation: "search", input: "first", privateData: false },
+  ]);
   assert.equal(operationSignal.aborted, true);
   assert.deepEqual(JSON.parse(output), {
     second: "Web research unavailable or refused. No details are available.",

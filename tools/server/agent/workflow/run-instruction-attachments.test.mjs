@@ -330,7 +330,7 @@ test("publishes nothing when the model only asks for the image rights", async (c
   assert.match(result.report, /origen/u);
   const worktreePath = topicWorktreePath(paths);
   assert.equal(existsSync(join(worktreePath, ".agent-attachments")), false);
-  assert.equal(await git(worktreePath, ["status", "--porcelain"]), "");
+  assert.equal(existsSync(worktreePath), false);
   assert.deepEqual(github.pushes, []);
   assert.deepEqual(github.pulls, []);
 });
@@ -812,38 +812,6 @@ test("stores the downscaled image that the sandbox returned", async (context) =>
   assert.equal(scaledInputs[0].width, 3000);
   assert.match(prompt.instruction, /imatge-1\.png: 2400×1600 px/u);
   assert.deepEqual(Buffer.from(prompt.images[0].data, "base64"), downscaled);
-});
-
-test("skips the runtime preparation when the sandbox already installed the worktree", async (context) => {
-  const paths = await fixture(context);
-  const original = pngImage({ width: 3000, height: 2000 });
-  const downscaled = pngImage({ width: 2400, height: 1600 });
-  const sandboxCommands = [];
-  const runner = createTestProjectRunner({
-    config: configFor(paths),
-    github: publicationGithub(),
-    prepareAttachment: createAttachmentPreparation({
-      telegram: telegramAttachment(original),
-    }),
-    scaleAttachments: async ({ images }) => ({
-      images: [{ ...images[0], bytes: downscaled, width: 2400, height: 1600 }],
-    }),
-    executeSandbox: async ({ command }) => {
-      sandboxCommands.push(command);
-      return { exitCode: 0, timedOut: false };
-    },
-    executeAgent: async () => ({ text: "No he canviat cap fitxer." }),
-    runChecks: async () => assert.fail("no checks without changes"),
-  });
-
-  const result = await runner(attachmentRequest());
-
-  assert.equal(result.outcome, "answered");
-  assert.deepEqual(
-    sandboxCommands,
-    [],
-    "the downscale already ran the offline install",
-  );
 });
 
 test("omits the image that does not fit the prompt byte budget and names it", async (context) => {

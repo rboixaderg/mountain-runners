@@ -150,9 +150,9 @@ const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 process.stdin.once('data', async () => {
   const client = await import(pathToFileURL(path.join(process.env.PI_CODING_AGENT_DIR, 'extensions', 'web-wire-client.mjs')));
-  const search = await client.requestWebResearch({operation:'search',input:'public query'});
-  const read = await client.requestWebResearch({operation:'read',input:'https://example.org/'});
-  const refused = await client.requestWebResearch({operation:'fetch',input:'https://example.org/'});
+  const search = await client.requestWebResearch({operation:'search',input:'public query',privateData:false});
+  const read = await client.requestWebResearch({operation:'read',input:'https://example.org/',privateData:false});
+  const refused = await client.requestWebResearch({operation:'fetch',input:'https://example.org/',privateData:false});
   const inherited = spawnSync('/bin/sh', ['-c', 'test -e /dev/fd/3'], {stdio:['ignore','ignore','ignore']}).status === 0;
   const result = {search,read,refused,inherited,args:process.argv.slice(2),env:process.env};
   process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:JSON.stringify(result)}]}})+'\\n');
@@ -201,8 +201,8 @@ process.stdin.once('data', async () => {
   });
   const received = JSON.parse(result.text);
   assert.deepEqual(calls, [
-    { operation: "search", input: "public query" },
-    { operation: "read", input: "https://example.org/" },
+    { operation: "search", input: "public query", privateData: false },
+    { operation: "read", input: "https://example.org/", privateData: false },
   ]);
   assert.match(
     received.search,
@@ -232,7 +232,7 @@ const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 process.stdin.once('data', async () => {
   const client = await import(pathToFileURL(path.join(process.env.PI_CODING_AGENT_DIR, 'extensions', 'web-wire-client.mjs')));
-  await client.requestWebResearch({operation:'search',input:'public query'});
+  await client.requestWebResearch({operation:'search',input:'public query',privateData:false});
 });
 `,
   );
