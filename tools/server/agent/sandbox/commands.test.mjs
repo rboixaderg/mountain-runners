@@ -121,15 +121,17 @@ test("mounts the documentation file inventory read-only for a check", (context) 
 });
 
 test("prepares an executable temporary path for model commands", () => {
-  assert.deepEqual(buildModelCommand("pnpm check"), [
+  const args = buildModelCommand("pnpm check");
+  assert.deepEqual(args.slice(0, 6), [
     "env",
     "HOME=/tmp",
     "MR_AGENT_BROWSER_PROFILE=chromium",
     "TMPDIR=/work/.agent-runtime-tmp",
     "bash",
     "-lc",
-    "pnpm check",
   ]);
+  assert.match(args[6], /mkdir -p \.agent-runtime-tmp/u);
+  assert.match(args[6], /pnpm check$/u);
 });
 
 test("ignores the sandbox temporary directories in the repository lint", async () => {
