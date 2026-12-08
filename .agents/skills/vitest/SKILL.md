@@ -3,7 +3,7 @@ name: vitest
 description: Vitest fast unit testing framework powered by Vite with Jest-compatible API. Use when writing tests, mocking, configuring coverage, or working with test filtering and fixtures.
 metadata:
   author: Anthony Fu
-  version: "2026.1.28"
+  version: "2026.10.23"
   source: Generated from https://github.com/vitest-dev/vitest, scripts located at https://github.com/antfu/skills
 ---
 
@@ -18,27 +18,7 @@ Vitest is a next-generation testing framework powered by Vite. It provides a Jes
 - Built-in coverage via V8 or Istanbul
 - Snapshot testing, mocking, and spy utilities
 
-> The skill is based on Vitest 3.x, generated at 2026-01-28.
-
-## Test value and redundancy
-
-Before adding or changing tests, review the existing tests for the affected
-behavior, including coverage at other test levels.
-
-- Map existing and proposed tests to requirements, behavior branches, boundary
-  values and distinct regression guarantees.
-- Identify redundant tests that cover the same behavior and branch without
-  protecting a different regression. Name the overlapping tests and explain
-  what coverage would remain if one were removed.
-- Do not treat similar names, shared setup or checks at different test levels
-  as proof of redundancy. Preserve tests that protect distinct contracts,
-  failure paths or integration boundaries.
-- Prefer extending an existing test or using a parameterized test for cases
-  with the same structure, while keeping failures easy to identify.
-- Add tests for missing behavior, not to increase test counts or reach an
-  arbitrary coverage number. Each new test must have a stated purpose.
-- When test cleanup is in scope, remove or consolidate proven redundancy and
-  run the affected tests. Otherwise, report it without deleting existing tests.
+> The skill is based on Vitest 5.1.0-beta.1, generated at 2026-10-23.
 
 ## Core
 
@@ -61,6 +41,9 @@ behavior, including coverage at other test levels.
 | Test Context | Test fixtures, context.expect, test.extend for custom fixtures | [features-context](references/features-context.md) |
 | Concurrency | Concurrent tests, parallel execution, sharding | [features-concurrency](references/features-concurrency.md) |
 | Filtering | Filter tests by name, file patterns, tags | [features-filtering](references/features-filtering.md) |
+| Test Tags | Label tests with tags to filter runs and apply shared options | [features-test-tags](references/features-test-tags.md) |
+| Reporters | Built-in reporters, default selection, CI/output config | [features-reporters](references/features-reporters.md) |
+| Benchmarking | Write benchmarks with the bench fixture (Tinybench) | [features-benchmarking](references/features-benchmarking.md) |
 
 ## Advanced
 

@@ -1,8 +1,66 @@
 # ADR 0013: Frontera de l'agent privat de desenvolupament
 
+## Decisió vigent
+
+Aquest resum recull la frontera tal com queda amb totes les esmenes. Els
+apartats següents conserven l'historial i el detall dels controls acceptats.
+
+- **Qui i què.** Una persona membre verificada del grup privat de Telegram
+  demana canvis en llenguatge natural. Un tema té una sola feina i una sola PR.
+  El servei no classifica les peticions ordinàries: obre un torn amb escriptura
+  al worktree del tema. Les ordres i confirmacions tenen tractament determinista.
+- **Què pot fer el servei.** Commit, push a la branca de treball, obrir o
+  continuar la PR i posar-hi l'etiqueta `preview`. No fa auto-merge, push a
+  `main`, canvis de protecció ni desplegament. Les sessions locals i la resta
+  d'agents mantenen les regles d'`AGENTS.md`.
+- **Preview.** El servei només posa l'etiqueta `preview` a la PR que crea. El
+  publicador de la fase 6 construeix el cap i confirma l'adreça. El servei no
+  comenta `/preview`.
+- **Merge demanat.** Una persona verificada l'autoritza amb `/merge`,
+  `/merge <PR>` o `/merge <PR> <SHA>`. També pot prémer «Publicar al web» a
+  l'avís vigent de la preview. Només «Sí, publicar a producció», premut per
+  la mateixa persona a la pregunta del servei, autoritza la PR i el SHA fixats. El servei torna a comprovar la
+  pertinença i només fusiona amb squash el SHA de la preview confirmada i
+  lliurada, amb la branca al dia i les comprovacions obligatòries en verd,
+  sense excepcions d'administrador. Si la branca requereix sincronització,
+  cal una preview nova i una nova autorització. Tancar un resultat desconegut
+  requereix consultar GitHub i no pot desencadenar cap merge. La persona
+  operadora també pot tancar el cas amb el servei aturat, en el supòsit acotat
+  de la [T11 de l'auditoria](../specs/agent-audit-remediation.md#t11-estats-que-bloquegen-sense-sortida).
+  El procediment és al [runbook de reconciliació](../operations/agent.md#reconciliació-de-resultats-desconeguts).
+- **Límit del merge.** El servei refusa la PR que canvia infraestructura:
+  fitxers a l'arrel o directament a `apps/web/`; `tools/`, `packages/`,
+  `apps/web/scripts/` i `apps/web/project.inlang/`; qualsevol camí amb un segment
+  que comenci per punt; `package.json`, `tsconfig*.json` i `*.config.*`. Comprova
+  tots dos noms dels reanomenaments. També
+  refusa enllaços simbòlics, submòduls i fitxers executables. La persona
+  mantenidora fusiona aquestes PR a GitHub.
+- **CI.** El servei llegeix la CI del SHA publicat i avisa el tema. No
+  reexecuta jobs ni repara la CI. No requereix `Actions: write`. Els avisos
+  de Telegram es poden repetir després d'un lliurament desconegut
+  ([ADR 0014](0014-operator-stop-and-repeatable-telegram-notices.md)).
+- **Credencials i sandbox.** La credencial de GitHub requereix `Contents: write`
+  i `Pull requests: write`, no `Workflows` ni escriptura d'`Actions`. Cap
+  credencial arriba al sandbox, que no té xarxa.
+- **Cerca web.** El servei pot consultar Brave i llegir pàgines públiques fora
+  del sandbox i aplica el control de divulgació abans de contactar cap destí.
+  Les cerques i les lectures d'URL de confiança que el model no marca com a
+  privades s'envien sense confirmació. Una feina que ha rebut recerca no fa push fins que una persona
+  autoritzada n'aprova en privat el candidat exacte. Això no autoritza cap
+  merge.
+- **Operació.** Aturar l'execució activa és de la persona operadora. El servei
+  s'instal·la i s'actualitza a mà des d'un commit revisat de `main`, amb
+  l'aprovació explícita de la persona mantenidora a la conversa local.
+- **Activació.** Un control només s'activa un cop verificat; l'acceptació d'una
+  esmena no activa cap permís.
+
+El comportament implementat és a
+[`tools/server/agent/README.md`](../../tools/server/agent/README.md) i els
+procediments, a [`docs/operations/agent.md`](../operations/agent.md).
+
 ## Estat
 
-Acceptada el 8 de novembre de 2026 amb el merge de la [PR #182](https://github.com/rboixaderg/mountain-runners/pull/182) a la T8.2 de la [fase 8](../specs/phase-8-editorial-assistance.md). L'acceptació no autoritza per si sola nous permisos, desplegaments ni canvis de configuració remota: els controls descrits aquí s'han de verificar abans d'activar-los.
+Acceptada el 8 de novembre de 2026 amb el merge de la [PR #182](https://github.com/rboixaderg/mountain-runners/pull/182) a la T8.2 de la [fase 8](../specs/phase-8/phase-8-editorial-assistance.md). L'acceptació no autoritza per si sola nous permisos, desplegaments ni canvis de configuració remota: els controls descrits aquí s'han de verificar abans d'activar-los.
 
 Esmenada el 9 de novembre de 2026 amb el merge de la [PR #183](https://github.com/rboixaderg/mountain-runners/pull/183), que aprova l'esmena acotada per executar el merge demanat explícitament per una persona verificada i alinea `AGENTS.md`, `CONTRIBUTING.md` i els [límits dels assistents](../ai-assistant.md). L'aprovació no activa cap permís: el merge demanat i la petició delegada de preview no s'habiliten fins que els controls d'aquest ADR estiguin verificats.
 
@@ -12,13 +70,23 @@ La mateixa revisió esmena l'[ADR 0009](0009-pr-previews-same-domain-and-own-bra
 
 Esmenada el 16 de novembre de 2026 per l'[ADR 0014](0014-operator-stop-and-repeatable-telegram-notices.md), només en dos punts: l'aturada de l'execució activa és de la persona operadora i un avís de Telegram es pot repetir després d'un lliurament desconegut. La resta d'aquest ADR no canvia.
 
+Esmenada el 20 i el 21 de novembre de 2026 amb els merges de la [PR #262](https://github.com/rboixaderg/mountain-runners/pull/262) (T8.9), la [PR #267](https://github.com/rboixaderg/mountain-runners/pull/267) (etiqueta de preview) i la [PR #273](https://github.com/rboixaderg/mountain-runners/pull/273) (retirada de `/preview`). Les tres esmenes són a l'apartat corresponent.
+
+Esmenada el 22 de novembre de 2026 amb el merge de la [PR #280](https://github.com/rboixaderg/mountain-runners/pull/280) (confirmació del merge en dos passos). L'acceptació no activa cap permís.
+
+Esmenada el 24 de novembre de 2026 amb la PR de la T25 de l'[especificació de correccions de l'agent](../specs/agent-audit-remediation.md). L'acceptació no activa cap permís.
+
+La persona mantenidora va acceptar el 24 de novembre de 2026 l'esmena de cerca web i revisió abans del push. En queda constància amb la PR de la T7 de l'[especificació de correccions de l'agent](../specs/agent-audit-remediation.md). L'acceptació no activa la cerca web.
+
+L'[esmena de divulgació de cerca web sense confirmació](#esmena-divulgació-de-cerca-web-sense-confirmació) s'accepta amb el merge de la [PR #358](https://github.com/rboixaderg/mountain-runners/pull/358). L'acceptació no activa la cerca web.
+
 ## Context
 
 La fase 8 proposa ampliar el futur assistent editorial privat a consultes i canvis de codi, mantenint una persona com a responsable de la revisió i el merge. El grup privat de Telegram seria la frontera d'accés humana. Cada tema seria una sessió compartida i podria contenir més d'una feina. La petició explícita d'una persona membre autoritza una implementació fins a una PR. Qui ha validat el resultat pot demanar després el merge d'aquella PR; sense aquesta petició, l'agent no fusiona, i no desplega mai.
 
-L'ampliació afecta les fronteres existents d'identitat, contingut autoritzat i eines. Els requisits i les amenaces són a [T8.1](../phase-8-t81-requisits-amenaces.md). La validació de T8.2 ha de distingir proves simulades de permisos reals i l'historial recuperat de l'execució recuperada.
+L'ampliació afecta les fronteres existents d'identitat, contingut autoritzat i eines. Els requisits i les amenaces són a [T8.1](../specs/phase-8/phase-8-t81-requisits-amenaces.md). La validació de T8.2 ha de distingir proves simulades de permisos reals i l'historial recuperat de l'execució recuperada.
 
-L'ADR 0003 no concedeix permís implícit als agents per fer push. Aquest ADR acceptat planteja una excepció acotada al futur servei privat: una petició clara d'implementació d'un membre verificat autoritza commit, push a la branca de treball i PR dins de l'abast demanat. L'esmena proposada hi afegeix que una comanda explícita i verificada d'un membre del grup, amb el commit ja validat, autoritza el merge d'aquella PR. Ni l'auto-merge, ni el push a `main`, ni els canvis de protecció, ni el desplegament formen part de l'excepció. Cal aprovar l'esmena i alinear `AGENTS.md` abans d'activar-la; les instruccions vigents continuen aplicant-se a les sessions locals i a la resta d'agents.
+L'ADR 0003 no concedeix permís implícit als agents per fer push. Aquest ADR acceptat planteja una excepció acotada al futur servei privat: una petició clara d'implementació d'un membre verificat autoritza commit, push a la branca de treball i PR dins de l'abast demanat. L'esmena aprovada a la PR #183 hi afegeix que una comanda explícita i verificada d'un membre del grup, amb el commit ja validat, autoritza el merge d'aquella PR. Ni l'auto-merge, ni el push a `main`, ni els canvis de protecció, ni el desplegament formen part de l'excepció. `AGENTS.md` hi està alineat; les instruccions vigents continuen aplicant-se a les sessions locals i a la resta d'agents.
 
 ## Comparació i proposta de pilot
 
@@ -44,6 +112,9 @@ El prototip local ha comprovat amb Telegram i el model configurat la separació 
 - **Privacitat.** La traça privada, les sessions, els logs i les còpies tenen controls d'accés i retenció explícits. Les PR i les branques són públiques: no hi entren identificadors personals, converses privades ni secrets. L'agent no pressuposa que una comprovació automàtica detecti totes les dades privades.
 
 ## Merge autoritzat per una persona (esmena acceptada)
+
+Registre de l'esmena original. La [decisió vigent](#decisió-vigent) incorpora la
+preview lliurada com a font del SHA i les altres esmenes posteriors.
 
 Els membres del grup són usuaris controlats i la seva instrucció és
 l'autorització. El merge continua sent una decisió humana: la persona que ha
@@ -156,9 +227,13 @@ L'[ADR 0009](0009-pr-previews-same-domain-and-own-branches.md) s'esmena en aques
 
 El publicador actual comprova que l'autor del comentari de GitHub sigui col·laborador; no veu la petició de Telegram. La delegació requereix, a més de l'esmena aprovada, proves del flux i dels permisos; fins que es facin, continua vigent el flux de preview amb autorització humana a GitHub.
 
-## Esmena proposada (T8.9, 20 de novembre de 2026)
+## Esmena (T8.9, 20 de novembre de 2026)
 
-Proposada fins que es fusioni la PR d'aquesta especificació. Substitueix la
+El mecanisme de preview d'aquesta esmena queda substituït per les dues esmenes
+següents. La reexecució i el permís `Actions: write` queden superats per les
+[correccions de l'auditoria](#esmena-correccions-de-lauditoria-24-de-novembre-de-2026).
+
+Acceptada amb el merge de la [PR #262](https://github.com/rboixaderg/mountain-runners/pull/262). Substitueix la
 regla que exigeix una petició explícita de preview: el servei la demana quan
 les comprovacions obligatòries del cap de la PR del tema són verdes. Conserva
 branques pròpies, vinculació al SHA i revalidació del publicador segons
@@ -177,10 +252,10 @@ No canvien la verificació i revocació de membres, el sandbox sense xarxa ni
 credencials, el merge determinista només a petició humana verificada, ni la
 protecció de producció.
 
-## Esmena proposada (etiqueta de preview, 21 de novembre de 2026)
+## Esmena (etiqueta de preview, 21 de novembre de 2026)
 
-Proposada fins que es fusioni la PR de l'[especificació de l'etiqueta de
-preview](../specs/preview-label.md). Substitueix, per al servei, el comentari
+Acceptada amb el merge de la [PR #267](https://github.com/rboixaderg/mountain-runners/pull/267),
+que defineix l'[especificació de l'etiqueta de preview](../specs/preview-label.md). Substitueix, per al servei, el comentari
 `/preview` de l'esmena T8.9: quan el servei crea la PR d'un tema, hi posa
 l'etiqueta `preview`, i cada push posterior del servei publica la preview segons
 l'esmena corresponent de l'[ADR 0009](0009-pr-previews-same-domain-and-own-branches.md).
@@ -199,15 +274,185 @@ Es mantenen la URL confirmada pel publicador per al cap actual, l'avís de falla
 planer, el merge determinista només a petició humana verificada i el sandbox sense
 xarxa ni credencials.
 
-## Esmena proposada (retirada de `/preview`, 21 de novembre de 2026)
+## Esmena (retirada de `/preview`, 21 de novembre de 2026)
 
-Proposada fins que es fusioni la PR de l'[especificació de la retirada de
+Acceptada amb el merge de la [PR #273](https://github.com/rboixaderg/mountain-runners/pull/273),
+que defineix l'[especificació de la retirada de
 `/preview`](../specs/retire-preview-command.md). Amb l'esmena corresponent de
 l'[ADR 0009](0009-pr-previews-same-domain-and-own-branches.md), el comentari
 `/preview` deixa de ser una petició de preview. El servei ja no el comenta des de
 l'esmena de l'etiqueta, i retira el codi que reconciliava els comentaris
 `/preview` anteriors, incloent-hi la lectura del compte autenticat del token.
 Aquesta esmena no afegeix cap operació al component de GitHub ni amplia el token.
+
+## Esmena (confirmació del merge en dos passos, 22 de novembre de 2026)
+
+Acceptada amb el merge de la [PR #280](https://github.com/rboixaderg/mountain-runners/pull/280),
+que defineix l'[especificació de la confirmació del merge amb una pregunta i
+una resposta](../specs/preview-merge-confirmation.md). L'esmena afegeix una via
+contextual en dos passos al literal `/merge`, sense activar cap permís.
+
+- **Abast i tasques.** La T1 fixa la font del SHA del merge. La T2 afegeix la
+  pregunta i la confirmació, actualitza la documentació operativa quan canviï i
+  alinea `AGENTS.md`, `CONTRIBUTING.md`, `docs/ai-assistant.md`,
+  `docs/architecture.md`, `docs/operations/` i les guies afectades abans d'activar.
+  La primera fusió real necessita l'aprovació explícita de la persona mantenidora.
+- **El text no autoritza.** Una validació com «La feina està validada» només
+  provoca una pregunta fixa. Només la resposta «Sí, a producció» (ajustada des
+  de «Sí» el 23 de novembre de 2026 abans d'activar, amb normalització tancada
+  que ignora majúscules, espais, accents, comes, la preposició «a» i signes
+  finals no interrogatius) de la mateixa persona verificada a aquella pregunta
+  autoritza el merge d'exactament la PR i el SHA de la preview confirmada. Només
+  compta la resposta directa a la pregunta, amb la identitat exacta de la
+  resposta; cites, reenviaments, edicions i fitxers o llegendes no autoritzen.
+  El transport de Telegram continua rebent només missatges nous: una edició mai
+  no autoritza res, i un cop enviada i admesa una confirmació vàlida no es pot
+  anul·lar editant-la a la cua. Cap altra prosa, text d'una PR, del model o
+  d'una eina, ni un assentiment simple no autoritzen res.
+- **Font del SHA (T1).** El SHA fixat és el de la preview confirmada i lliurada al
+  tema, amb l'identificador del missatge desat després de l'enviament, i substitueix
+  el de l'últim avís de CI verd a totes les formes de `/merge`. Aquesta esmena en
+  fixa la font directament, sense dependre de l'aprovació de l'esmena T8.9, i
+  substitueix la font del SHA de l'apartat «Merge autoritzat per una persona» i de
+  l'esmena T8.4. La sintaxi i la resta de controls de `/merge` no canvien.
+- **Controls.** Es mantenen la pertinença comprovada en el moment de confirmar, PR
+  oberta, no esborrany, base `main`, repositori principal, cap igual al SHA fixat,
+  comprovacions obligatòries en verd, branca al dia, etiqueta `preview`, cap
+  `preview-revoked`, cap bypass d'administrador i mètode squash.
+- **Producció.** La fusió és a `main`. El desplegament s'inicia amb aquest push
+  segons `.github/workflows/artifact.yml` i els controls de producció; el servei no
+  fa cap operació nova, no garanteix la publicació, no en consulta l'estat i no
+  tanca cap PR sense fusionar.
+- **Sense mitjans nous.** No hi ha model, interfície ni transport nou, i no hi ha
+  cap credencial ni operació de GitHub nova. La pregunta és un missatge i la
+  confirmació una resposta.
+- **Idempotència i incertesa.** Una confirmació repetida o un reinici no
+  fusionen dues vegades, i un avís substituït o d'enviament incert queda inert. Un resultat
+  desconegut es reconcilia llegint la PR abans de res. En aquesta esmena, si la
+  PR no constava fusionada, només una persona verificada el resolia amb
+  `/merge <PR> <SHA>`. La [T11 de l'auditoria](../specs/agent-audit-remediation.md#t11-estats-que-bloquegen-sense-sortida)
+  substitueix l'exclusivitat de la via de Telegram. Cap via de reconciliació
+  autoritza repetir el merge ni saltar controls.
+- **Cap permís actiu.** Els controls s'han de provar abans d'activar-los i la
+  primera fusió real requereix l'aprovació de la persona mantenidora.
+
+## Esmena (correccions de l'auditoria, 24 de novembre de 2026)
+
+Aprovada per la persona mantenidora amb la T25 de l'[especificació de correccions
+de l'agent](../specs/agent-audit-remediation.md). L'acceptació no activa cap
+permís ni canvia cap credencial; la implementació són les tasques T2 i T26.
+
+- **Merge només de contingut.** `/merge` i la confirmació contextual «Sí, a
+  producció» només fusionen una PR el commit fixat de la qual canvia
+  exclusivament camins sota `apps/web/src/content/` i
+  `apps/web/src/content-assets/`. En qualsevol altre cas el servei refusa amb un
+  avís clar i la persona mantenidora revisa la PR i la fusiona a GitHub. Motiu:
+  els membres no són tècnics i `main` no exigeix revisió, i el codi que arriba a
+  `main` s'executa amb privilegis (publicació de previews, eines de release i
+  l'agent mateix). Un CODEOWNERS obligatori no funciona, perquè el servei crea
+  les PR amb el mateix compte que les hauria d'aprovar. La resta dels controls
+  del merge no canvia.
+- **Sense reexecució de jobs.** Es retira la reexecució única de comprovacions
+  fallides de l'esmena T8.9. El token deixa de necessitar `Actions: write`, que
+  la persona mantenidora retira un cop desplegada la implementació. Una
+  cancel·lació, un temps esgotat o una fallada d'inici s'informen com qualsevol
+  altra fallada de CI.
+- **Sense reparació automàtica.** Es retira la reparació automàtica acotada de
+  CI: el tema rep l'avís de la fallada i un membre demana el canvi.
+  Evidència: la traça privada registra 2 reparacions iniciades
+  (`ci_repair_requested`) des de l'activació.
+- **Sense canvis.** El sandbox sense xarxa ni credencials, la verificació de
+  membres, el merge fixat a la preview confirmada i la prohibició que l'agent
+  desplegui es mantenen.
+
+**Revisió del 25 de novembre de 2026.** La persona mantenidora amplia el que es
+pot fusionar des del tema: substitueix «Merge només de contingut» per tot excepte
+infraestructura. El servei refusa si algun camí canviat, amb tots dos noms d'un
+reanomenament, és a l'arrel del repositori o directament a `apps/web/`; és sota
+`.github/`, `.agents/`, `.claude/`, `.husky/`, `.opencode/`, `tools/`,
+`packages/`, `apps/web/scripts/` o `apps/web/project.inlang/`; té algun nom que
+comença per punt, o és un `package.json`, `tsconfig*.json` o `*.config.*`. La
+resta, com els components, els estils, les pàgines i el contingut, es pot
+fusionar. Motiu: els membres també canvien l'estructura HTML i els estils.
+S'accepta que el codi de l'aplicació que fusiona un membre s'executi al build de
+producció a GitHub Actions. Els enllaços simbòlics, els submòduls i els fitxers
+executables es continuen refusant.
+
+## Esmena (cerca web i revisió abans del push, 24 de novembre de 2026)
+
+Acceptada per la persona mantenidora. Aquesta esmena concreta la frontera de la
+[T8.10](../specs/phase-8/phase-8-editorial-assistance.md#t810-cerca-web-de-lagent-privat).
+No activa cap permís.
+
+- **Sortida de xarxa.** El component de confiança ofereix cerca amb Brave i
+  lectura de pàgines públiques. El sandbox no rep xarxa, credencials ni accés
+  al canal del component. El servei rebutja destinacions internes i producció, i
+  revalida la destinació abans de cada connexió, també en les redireccions.
+  Aplica el control de divulgació abans de resoldre el nom de domini, perquè
+  la consulta DNS transmet aquest nom al resolutor. Si cal divulgar dades
+  privades o hi ha dubte, mostra al tema la petició exacta i el destinatari
+  sense previsualitzar els enllaços. El torn acaba abans
+  d'esperar la resposta. Només una resposta directa i explícita de la mateixa
+  persona pot autoritzar un enviament. El servei en revalida la pertinença i
+  consumeix l'aprovació un sol cop. Això no autoritza edicions, publicació ni
+  merge.
+- **Revisió privada abans de publicar.** Aquesta és l'excepció al push
+  automàtic de T8.9. Abans de lliurar resultats web al model, el servei registra
+  que la feina ha rebut recerca. El bloqueig es manté entre torns i reinicis.
+  Les referències originals a la represa entre temes i a la reparació automàtica
+  de CI corresponen a fluxos retirats. Cap push
+  d'aquella feina no surt del servei fins que una persona autoritzada ha revisat
+  l'historial nou i les metadades que es farien públiques, a partir d'una còpia
+  de només lectura al servei de confiança. Una PR en esborrany no és una
+  revisió privada. L'aprovació queda vinculada al repositori, la branca, el
+  commit i les metadades exactes, així com a la base i l'estat esperat de la
+  branca remota. El servei ho revalida abans de fer push del commit aprovat.
+  Una discrepància invalida l'aprovació. Si el resultat del push és desconegut,
+  el servei el reconcilia amb GitHub abans de repetir cap efecte. La resposta i
+  les fonts de Telegram no formen part del cos de la PR.
+
+Les comprovacions i la revisió es fan abans d'activar la cerca. No canvien el
+merge ni el desplegament.
+
+## Esmena (divulgació de cerca web sense confirmació)
+
+Proposada a la [PR #358](https://github.com/rboixaderg/mountain-runners/pull/358);
+el merge de la PR l'accepta. Concreta qui decideix el dubte de l'esmena de cerca
+web i no activa cap permís.
+
+- **Marca del model.** Cada petició de cerca o lectura porta `privateData`. El
+  model la marca quan la consulta o l'URL conté o pot contenir dades privades, o
+  quan dubta. Una petició sense la marca es tracta com a privada.
+- **Sense confirmació.** Una cerca no marcada s'envia a Brave. Una lectura no
+  marcada només s'envia si l'URL és exactament una que la persona ha escrit en
+  la instrucció o una que Brave ha retornat en el mateix torn. Les redireccions
+  d'aquesta lectura les tria el lloc, no el model, i se segueixen amb les
+  mateixes exclusions.
+- **Amb confirmació.** Una petició marcada, o una lectura d'un altre URL, demana
+  confirmació com fins ara. Així un text injectat en un resultat no pot fer que
+  el model enviï dades a un destí que ell triï. Una aprovació represa tracta com
+  a privada cada redirecció posterior.
+- **Sense canvis.** Els secrets i els identificadors detectats es refusen
+  sempre. Les exclusions de producció i de xarxes internes i la revisió privada
+  abans del push es mantenen.
+
+Risc acceptat: el model pot no marcar una consulta de cerca que conté dades
+privades, i Brave la rep. La revisió abans del push no recupera aquesta
+divulgació.
+
+## Esmena (confirmació amb botons de Telegram)
+
+Els botons substitueixen les respostes literals de l'esmena anterior.
+«Publicar al web» demana confirmació i no autoritza cap fusió. Només el membre
+verificat que ha iniciat la validació pot confirmar o cancel·lar la seva
+pregunta. La pregunta caduca al cap de 24 hores i és d'un sol ús. El servei
+comprova la pertinença en admetre cada clic i de nou en confirmar.
+
+Només s'accepten clics en missatges del propi bot, al grup privat i al mateix
+tema. La PR i el SHA es resolen exclusivament de l'estat del servei lligat al
+missatge i a la sessió, no de les dades del botó. Es mantenen els controls de
+branca, fitxers, comprovacions, feina posterior i fixació del SHA. `/merge`
+no canvia. L'esmena no activa permisos ni autoritza cap fusió real de prova.
 
 ## Comprovacions i punts pendents
 
@@ -223,7 +468,7 @@ La prova no descarrega la imatge i no modifica la configuració del VPS. La vers
 
 La persona mantenidora informa que el VPS té 2 vCPU, 4 GB de RAM i 40 GB de disc. Aquesta capacitat no indica l'espai ni la memòria disponibles mentre funcionen els altres serveis. Abans d'activar el pilot cal provar la connexió del pont amb l'entorn aïllat, concretar i verificar els límits de recursos, preparar l'aturada i revisar les dades que reben el model, els logs i les còpies. Hi ha una execució activa global i fins a deu instruccions pendents, segons T8.1. Els límits numèrics de CPU, memòria, disc i temps no es poden donar per provats amb el contenidor local.
 
-Les proves de revocació, dos autors, continuació entre fils, recuperació d'efectes externs i preview es completen sobre la base operativa segons la planificació aprovada. La prova real de revocació continua pendent.
+Les proves de revocació, dos autors, continuació entre fils, recuperació d'efectes externs i preview es preveien sobre la base operativa. La prova real d'expulsió a Telegram no es va fer: la persona mantenidora la va descartar al tancament de [T8.5](../specs/phase-8/phase-8-editorial-assistance.md#t85-auditoria-revocació-i-recuperació), amb el cas de la cua cobert per proves del servei. Es mantenen els controls de pertinença.
 
 La [PR #181](https://github.com/rboixaderg/mountain-runners/pull/181) ha reordenat el primer pilot fins a PR. L'aprovació d'aquest ADR no autoritza per si sola cap desplegament o canvi remot. `AGENTS.md`, `CONTRIBUTING.md` i `docs/ai-assistant.md` ja estan alineats amb la frontera; [`docs/architecture.md`](../architecture.md) s'alinea en aquesta mateixa revisió, sense alterar el xat públic ni la revisió humana.
 

@@ -25,9 +25,15 @@ const schema = `
     author_identifier INTEGER NOT NULL,
     instruction TEXT NOT NULL,
     attachments TEXT,
+    reply_message_identifier INTEGER,
+    exact_direct_reply INTEGER NOT NULL DEFAULT 0 CHECK (exact_direct_reply IN (0, 1)),
     status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'uncertain', 'done', 'rejected')),
     outcome TEXT,
     created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS instruction_callbacks (
+    update_identifier INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS trace (
     sequence INTEGER PRIMARY KEY,
@@ -64,33 +70,8 @@ export class AdmissionQueue {
     this.#database = new DatabaseSync(path);
     this.#database.exec(`PRAGMA busy_timeout = ${busyTimeoutMilliseconds}`);
     this.#database.exec(schema);
-    this.#migrate();
     this.#maxPending = maxPending;
     this.#now = now;
-  }
-
-  // An existing database predates the attachment column. The migration is
-  // idempotent: it adds the column when it is missing and copies a single image
-  // into the list the queue now stores.
-  #migrate() {
-    // One transaction: a migration that fails leaves the old schema and the old
-    // rows exactly as they were.
-    this.#transaction(() => {
-      const columns = this.#database
-        .prepare("PRAGMA table_info(instructions)")
-        .all();
-      if (columns.some((column) => column.name === "attachments")) {
-        return;
-      }
-      this.#database.exec(
-        "ALTER TABLE instructions ADD COLUMN attachments TEXT",
-      );
-      if (columns.some((column) => column.name === "attachment")) {
-        this.#database.exec(
-          "UPDATE instructions SET attachments = '[' || attachment || ']' WHERE attachment IS NOT NULL",
-        );
-      }
-    });
   }
 
   #transaction(callback) {
@@ -134,6 +115,9 @@ export class AdmissionQueue {
     authorIdentifier,
     instruction,
     attachments = [],
+    replyMessageIdentifier = null,
+    exactDirectReply = false,
+    callbackData,
   }) {
     return this.#transaction(() => {
       const existing = this.#database
@@ -161,8 +145,8 @@ export class AdmissionQueue {
       this.#database
         .prepare(
           `INSERT INTO instructions
-             (update_identifier, message_identifier, session_key, author_identifier, instruction, attachments, status, outcome, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (update_identifier, message_identifier, session_key, author_identifier, instruction, attachments, reply_message_identifier, exact_direct_reply, status, outcome, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           updateIdentifier,
@@ -171,10 +155,20 @@ export class AdmissionQueue {
           authorIdentifier,
           instruction,
           attachments.length === 0 ? null : JSON.stringify(attachments),
+          replyMessageIdentifier,
+          exactDirectReply === true && replyMessageIdentifier !== null ? 1 : 0,
           status,
           outcome,
           this.#now().toISOString(),
         );
+
+      if (callbackData !== undefined) {
+        this.#database
+          .prepare(
+            "INSERT INTO instruction_callbacks (update_identifier, data) VALUES (?, ?)",
+          )
+          .run(updateIdentifier, callbackData);
+      }
 
       if (outcome === "queue_blocked") return "rejected_blocked";
       if (outcome === "queue_full") return "rejected_full";
@@ -196,7 +190,9 @@ export class AdmissionQueue {
       const request = this.#database
         .prepare(
           `SELECT sequence, update_identifier, message_identifier, session_key,
-                  author_identifier, instruction, attachments
+                  author_identifier, instruction, attachments,
+                  reply_message_identifier, exact_direct_reply,
+                  (SELECT data FROM instruction_callbacks WHERE update_identifier = instructions.update_identifier) AS callback_data
            FROM instructions
            WHERE status = 'pending'
            ORDER BY sequence
@@ -220,6 +216,11 @@ export class AdmissionQueue {
         instruction: request.instruction,
         attachments:
           request.attachments === null ? [] : JSON.parse(request.attachments),
+        replyMessageIdentifier: request.reply_message_identifier,
+        exactDirectReply: request.exact_direct_reply === 1,
+        ...(request.callback_data === null
+          ? {}
+          : { callbackData: request.callback_data }),
       };
     });
   }
@@ -273,7 +274,7 @@ export class AdmissionQueue {
   uncertain() {
     return this.#database
       .prepare(
-        `SELECT update_identifier, session_key, created_at
+        `SELECT update_identifier, session_key, author_identifier, created_at
          FROM instructions WHERE status = 'uncertain' ORDER BY sequence`,
       )
       .all();
@@ -307,21 +308,6 @@ export class AdmissionQueue {
     });
   }
 
-  status(updateIdentifier) {
-    return this.#database
-      .prepare("SELECT status FROM instructions WHERE update_identifier = ?")
-      .get(updateIdentifier)?.status;
-  }
-
-  pendingCount() {
-    const { count } = this.#database
-      .prepare(
-        "SELECT COUNT(*) AS count FROM instructions WHERE status = 'pending'",
-      )
-      .get();
-    return count;
-  }
-
   /**
    * True while an instruction is running or has an unknown external result. A
    * caller that performs its own external work must not start it in this state.
@@ -331,20 +317,115 @@ export class AdmissionQueue {
   }
 
   /**
-   * Whether the session has another instruction pending or running besides the
-   * given one: work that the person has not seen the result of.
+   * True while any admitted instruction waits to run. Idle work that may change
+   * a worktree must not start in this state.
    */
-  hasOtherInstructions(sessionKey, updateIdentifier) {
+  hasPendingInstructions() {
+    return (
+      this.#database
+        .prepare("SELECT 1 FROM instructions WHERE status = 'pending' LIMIT 1")
+        .get() !== undefined
+    );
+  }
+
+  /**
+   * Whether the session has another instruction pending or running besides the
+   * given one: work that the person has not seen the result of. A button click
+   * is not work of its own, so `ignoringCallbacks` leaves clicks out: a repeated
+   * or concurrent click never blocks the authorization it belongs to.
+   */
+  hasOtherInstructions(
+    sessionKey,
+    updateIdentifier,
+    { ignoringCallbacks = false } = {},
+  ) {
+    const callbacks =
+      ignoringCallbacks === true
+        ? `AND NOT EXISTS (
+             SELECT 1 FROM instruction_callbacks
+             WHERE instruction_callbacks.update_identifier = instructions.update_identifier
+           )`
+        : "";
     return (
       this.#database
         .prepare(
           `SELECT 1 FROM instructions
            WHERE session_key = ? AND update_identifier <> ?
              AND status IN ('pending', 'running')
+             ${callbacks}
            LIMIT 1`,
         )
         .get(sessionKey, updateIdentifier) !== undefined
     );
+  }
+
+  /**
+   * Whether the session has another instruction whose external effects are not
+   * settled yet: pending, running or with an unknown result.
+   */
+  hasUnsettledInstructions(sessionKey, updateIdentifier) {
+    return (
+      this.#database
+        .prepare(
+          `SELECT 1 FROM instructions
+           WHERE session_key = ? AND update_identifier <> ?
+             AND status IN ('pending', 'running', 'uncertain')
+           LIMIT 1`,
+        )
+        .get(sessionKey, updateIdentifier) !== undefined
+    );
+  }
+
+  /**
+   * Whether the same topic admitted another instruction between two of its
+   * persisted updates. Both endpoints must exist in that topic and be in
+   * sequence order; anything else fails closed. Rows whose outcome is
+   * `excludingOutcome` are not intervening work.
+   */
+  hasInterveningInstructions({
+    sessionKey,
+    afterUpdateIdentifier,
+    updateIdentifier,
+    excludingOutcome,
+    ignoringRejectedCallbacks = false,
+  }) {
+    const after = this.#database
+      .prepare(
+        "SELECT sequence, session_key FROM instructions WHERE update_identifier = ?",
+      )
+      .get(afterUpdateIdentifier);
+    const current = this.#database
+      .prepare(
+        "SELECT sequence, session_key FROM instructions WHERE update_identifier = ?",
+      )
+      .get(updateIdentifier);
+    if (
+      after === undefined ||
+      current === undefined ||
+      after.session_key !== sessionKey ||
+      current.session_key !== sessionKey ||
+      after.sequence >= current.sequence
+    ) {
+      return true;
+    }
+    const excluded = excludingOutcome ?? null;
+    const outcomeFilter =
+      excluded === null ? "" : "AND (outcome IS NULL OR outcome <> ?)";
+    const rejectedCallbackFilter = ignoringRejectedCallbacks
+      ? `AND NOT (status = 'rejected' AND EXISTS (
+           SELECT 1 FROM instruction_callbacks
+           WHERE instruction_callbacks.update_identifier = instructions.update_identifier
+         ))`
+      : "";
+    const query = `SELECT COUNT(*) AS count FROM instructions
+                   WHERE session_key = ? AND sequence > ? AND sequence < ?
+                   ${outcomeFilter} ${rejectedCallbackFilter}`;
+    const parameters =
+      excluded === null
+        ? [sessionKey, after.sequence, current.sequence]
+        : [sessionKey, after.sequence, current.sequence, excluded];
+    const { count } = this.#database.prepare(query).get(...parameters);
+    return count > 0;
   }
 
   /** Whether an update already has a trace entry with this action. */

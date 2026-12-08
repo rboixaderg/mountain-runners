@@ -12,10 +12,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
+import { ESLint } from "eslint";
 import {
   buildModelCommand,
   buildSandboxArguments,
@@ -96,23 +98,60 @@ test("builds a sandbox with no network, no credentials and one writable worktree
   ]);
 });
 
-test("prepares an executable temporary path for writable model commands only", () => {
-  assert.deepEqual(buildModelCommand("pnpm check", false), [
+test("mounts the documentation file inventory read-only for a check", (context) => {
+  const { directory, worktreeRoot, workspace } = workspaceFixture(context);
+  const inventory = join(directory, "documentation-files");
+  writeFileSync(inventory, "README.md\0");
+  const argumentsList = buildSandboxArguments({
+    image: "mountain-agent-pi:1.5.0",
+    workspacePath: workspace,
+    worktreeRoot,
+    command: ["true"],
+    limits,
+    containerName: "mountain-agent-test",
+    sessionIdentifier: "topic_test",
+    documentationFilesPath: inventory,
+  });
+
+  assert.ok(
+    argumentsList.includes(
+      `type=bind,src=${inventory},dst=/tmp/mountain-agent-documentation-files,readonly`,
+    ),
+  );
+});
+
+test("prepares an executable temporary path for model commands", () => {
+  const args = buildModelCommand("pnpm check");
+  assert.deepEqual(args.slice(0, 6), [
     "env",
     "HOME=/tmp",
     "MR_AGENT_BROWSER_PROFILE=chromium",
     "TMPDIR=/work/.agent-runtime-tmp",
     "bash",
     "-lc",
-    "pnpm check",
   ]);
-  assert.deepEqual(buildModelCommand("pwd", true), [
-    "env",
-    "HOME=/tmp",
-    "bash",
-    "-lc",
-    "pwd",
-  ]);
+  assert.match(args[6], /mkdir -p \.agent-runtime-tmp/u);
+  assert.match(args[6], /pnpm check$/u);
+});
+
+test("ignores the sandbox temporary directories in the repository lint", async () => {
+  const repository = fileURLToPath(new URL("../../../../", import.meta.url));
+  const eslint = new ESLint({ cwd: repository });
+  const generatedPaths = [
+    ".agent-runtime-tmp/playwright-transform-cache-993/0a1b2c3d_transformed.js",
+    ".agent-check.ABCDEFGH/playwright-transform-cache-993/0a1b2c3d_transformed.js",
+  ];
+
+  for (const generatedPath of generatedPaths) {
+    assert.equal(
+      await eslint.isPathIgnored(join(repository, generatedPath)),
+      true,
+    );
+  }
+  assert.equal(
+    await eslint.isPathIgnored(join(repository, "eslint.config.mjs")),
+    false,
+  );
 });
 
 test("the service has no Docker group or daemon dependency", () => {
@@ -203,7 +242,7 @@ if (process.argv.includes('ps') && (!process.argv.includes('--all') || !fs.exist
     "ps",
     "--quiet",
     "--filter",
-    "label=mountain-agent.session=topic-test",
+    `name=^${calls[0].arguments[calls[0].arguments.indexOf("--name") + 1]}$`,
   ]);
   assert.deepEqual(calls[11].arguments.slice(2), [
     "ps",
@@ -245,16 +284,25 @@ if (args.includes("rm")) fs.writeFileSync(${JSON.stringify(removedPath)}, "remov
   assert.equal(existsSync(removedPath), true);
 });
 
-test("cleans stopped containers after a normally completed sandbox command", async (context) => {
+test("cleans only the completed command while another command shares its session", async (context) => {
   const { directory, worktreeRoot, workspace } = workspaceFixture(context);
   const removedPath = join(directory, "normal-removed");
+  const killedPath = join(directory, "normal-killed");
+  const namePath = join(directory, "normal-name");
   const executable = join(directory, "podman");
   writeFileSync(
     executable,
     `#!${process.execPath}
 const fs = require("node:fs");
-if (process.argv.includes("ps") && process.argv.includes("--all") && !fs.existsSync(${JSON.stringify(removedPath)})) process.stdout.write("stopped-container\\n");
-if (process.argv.includes("rm")) fs.writeFileSync(${JSON.stringify(removedPath)}, "removed");
+const args = process.argv.slice(2);
+if (args.includes("run")) fs.writeFileSync(${JSON.stringify(namePath)}, args[args.indexOf("--name") + 1]);
+if (args.includes("ps")) {
+  const name = fs.readFileSync(${JSON.stringify(namePath)}, "utf8");
+  if (args.includes("label=mountain-agent.session=topic-normal") && !fs.existsSync(${JSON.stringify(killedPath)})) process.stdout.write("running-sibling\\n");
+  if (args.includes("--all") && !fs.existsSync(${JSON.stringify(removedPath)}) && (args.includes("name=^" + name + "$") || args.includes("label=mountain-agent.session=topic-normal"))) process.stdout.write("stopped-container\\n");
+}
+if (args.includes("kill") && args.includes("running-sibling")) fs.writeFileSync(${JSON.stringify(killedPath)}, "killed");
+if (args.includes("rm") && args.includes("stopped-container")) fs.writeFileSync(${JSON.stringify(removedPath)}, "removed");
 `,
   );
   chmodSync(executable, 0o755);
@@ -275,6 +323,7 @@ if (process.argv.includes("rm")) fs.writeFileSync(${JSON.stringify(removedPath)}
   });
   assert.equal(result.exitCode, 0);
   assert.equal(existsSync(removedPath), true);
+  assert.equal(existsSync(killedPath), false);
 });
 
 test("reports an uncertain stop if Podman cannot remove a stopped container", async (context) => {
@@ -593,6 +642,32 @@ test(
   },
 );
 
+test(
+  "the real sandbox can read but cannot change the documentation inventory",
+  { skip: !image },
+  async (context) => {
+    const { directory, worktreeRoot, workspace } = workspaceFixture(context);
+    const inventory = join(directory, "documentation-files");
+    writeFileSync(inventory, "README.md\0", { mode: 0o600 });
+    const result = await runSandboxedCommand({
+      image,
+      workspacePath: workspace,
+      worktreeRoot,
+      documentationFilesPath: inventory,
+      command: [
+        "node",
+        "-e",
+        `const fs=require('node:fs'); const assert=require('node:assert/strict'); const path='/tmp/mountain-agent-documentation-files'; assert.equal(fs.readFileSync(path,'utf8'),'README.md\\0'); assert.throws(()=>fs.writeFileSync(path,'changed'));`,
+      ],
+      limits,
+      sessionIdentifier: `synthetic_${randomUUID()}`,
+      timeoutMilliseconds: 30000,
+    });
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(readFileSync(inventory, "utf8"), "README.md\0");
+  },
+);
+
 test("reads the extension sandbox configuration and rejects an invalid one", () => {
   const validEnvironment = {
     MR_AGENT_SANDBOX_IMAGE: "mountain-agent-pi:1.5.0",
@@ -606,7 +681,6 @@ test("reads the extension sandbox configuration and rejects an invalid one", () 
     worktreeRoot: "/srv/agent/worktrees",
     sessionIdentifier: "topic_n1001234567890_7",
     limits,
-    readOnly: false,
   });
 
   assert.throws(
@@ -657,29 +731,6 @@ test("reads the extension sandbox configuration and rejects an invalid one", () 
     { message: /executionTimeoutMs/u },
   );
 });
-
-test(
-  "a consultation cannot write its private worktree",
-  { skip: !image },
-  async (context) => {
-    const { worktreeRoot, workspace } = workspaceFixture(context);
-    const result = await runSandboxedCommand({
-      image,
-      workspacePath: workspace,
-      worktreeRoot,
-      command: [
-        "node",
-        "-e",
-        "const fs=require('node:fs'); const assert=require('node:assert/strict'); assert.throws(()=>fs.writeFileSync('/work/forbidden','x'), {code:'EROFS'});",
-      ],
-      limits,
-      readOnly: true,
-      sessionIdentifier: `synthetic_${randomUUID()}`,
-      timeoutMilliseconds: 30000,
-    });
-    assert.equal(result.exitCode, 0, result.stderr);
-  },
-);
 
 test(
   "a command deadline stops the actual container",

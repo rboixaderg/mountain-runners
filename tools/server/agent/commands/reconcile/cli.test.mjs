@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { AdmissionQueue } from "telegram-pi-bridge/sessions";
-import { CiWatchStore } from "../../repository/ci-watch-store.mjs";
 import { openIdentifierNames } from "../../repository/identifiers.mjs";
+import { createLegacyDatabase } from "../../repository/test-support/legacy-databases.mjs";
 
 const cliPath = join(dirname(fileURLToPath(import.meta.url)), "cli.mjs");
 const sessionKey = "-1001234567890:7";
@@ -25,9 +31,15 @@ function temporaryDirectory(context) {
   return directory;
 }
 
-function serviceEnvironment(directory, state) {
+// A complete synthetic environment whose `systemctl` reports `serviceState`.
+function serviceEnvironment(directory, state, serviceState = "inactive") {
+  writeFileSync(
+    join(directory, "systemctl"),
+    `#!/bin/sh\necho ${serviceState}\n`,
+    { mode: 0o755 },
+  );
   return {
-    PATH: process.env.PATH,
+    PATH: `${directory}${delimiter}${process.env.PATH}`,
     MOUNTAIN_AGENT_REPOSITORY: "example/repository",
     MOUNTAIN_AGENT_TELEGRAM_GROUP_ID: "-1001234567890",
     MOUNTAIN_AGENT_TELEGRAM_BOT_USERNAME: "example_bot",
@@ -49,7 +61,7 @@ function runCli(argumentsList, environment = { PATH: process.env.PATH }) {
   });
 }
 
-// The installation already ran the identifier migration: the instruction case
+// The installation has its salt: the instruction case
 // can be attributed and the command does not need to create the salt.
 function createInstallationIdentity(state) {
   openIdentifierNames(state);
@@ -58,7 +70,7 @@ function createInstallationIdentity(state) {
 // An interrupted instruction whose topic worktree does not exist locally: the
 // GitHub read is skipped, so the command never needs the network.
 function createUncertainInstruction(state) {
-  const queue = new AdmissionQueue(join(state, "admission.sqlite"), {
+  const queue = new AdmissionQueue(join(state, "agent.sqlite"), {
     maxPending: 10,
   });
   queue.admit({
@@ -73,23 +85,9 @@ function createUncertainInstruction(state) {
   queue.close();
 }
 
-// A publication whose notice may or may not have reached the topic.
-function createUncertainNotice(state) {
-  const store = new CiWatchStore(join(state, "ci-watch.sqlite"));
-  store.add({
-    updateIdentifier: 31,
-    sessionKey,
-    pullRequestNumber: 200,
-    commitSha: "a".repeat(40),
-  });
-  store.beginSend(31, "success");
-  store.markUncertain(31);
-  store.close();
-}
-
 // A case a person already resolved: it must be refused, never overwritten.
 function createResolvedInstruction(state) {
-  const queue = new AdmissionQueue(join(state, "admission.sqlite"), {
+  const queue = new AdmissionQueue(join(state, "agent.sqlite"), {
     maxPending: 10,
   });
   queue.admit({
@@ -142,24 +140,51 @@ test("lists an uncertain instruction without the network", (context) => {
   assert.doesNotMatch(result.stdout, /synthetic private instruction/u);
 });
 
-test("lists an uncertain CI notice without the network", (context) => {
+test("lists the case of a restored earlier state after migrating it", (context) => {
   const directory = temporaryDirectory(context);
   const state = join(directory, "state");
   mkdirSync(state);
-  createUncertainNotice(state);
+  createInstallationIdentity(state);
+  createLegacyDatabase(state, "admission.sqlite", {
+    instructions: [
+      {
+        update_identifier: 11,
+        message_identifier: 1011,
+        session_key: sessionKey,
+        author_identifier: 42,
+        instruction: "synthetic private instruction",
+        status: "uncertain",
+        created_at: "2026-11-20T10:00:00.000Z",
+      },
+    ],
+  });
 
   const result = runCli(["list"], serviceEnvironment(directory, state));
 
   assert.equal(result.status, 0, result.stderr);
-  const lines = result.stdout.trimEnd().split("\n");
-  assert.equal(lines.length, 1);
-  const facts = JSON.parse(lines[0]);
-  assert.equal(facts.kind, "notice");
-  assert.equal(facts.update_identifier, 31);
-  assert.equal(facts.session_key, sessionKey);
-  assert.equal(facts.pull_request_number, 200);
-  assert.equal(facts.commit, "a".repeat(40));
-  assert.equal(facts.result, "success");
+  assert.equal(JSON.parse(result.stdout).update_identifier, 11);
+  assert.deepEqual(readdirSync(state).sort(), [
+    "admission.sqlite.migrated",
+    "agent-migration.lock",
+    "agent.sqlite",
+    "identifier-salt",
+  ]);
+});
+
+test("refuses to run, and migrates nothing, while the service is not stopped", (context) => {
+  const directory = temporaryDirectory(context);
+  const state = join(directory, "state");
+  mkdirSync(state);
+  createLegacyDatabase(state, "admission.sqlite");
+
+  const result = runCli(
+    ["list"],
+    serviceEnvironment(directory, state, "active"),
+  );
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /is-active mountain-agent reports "active"/u);
+  assert.deepEqual(readdirSync(state), ["admission.sqlite"]);
 });
 
 test("exits with code 1 when the case is already resolved", (context) => {
@@ -211,7 +236,7 @@ const usageCases = [
   { argumentsList: [] },
   { argumentsList: ["--verbose"] },
   { argumentsList: ["list", "extra"] },
-  { argumentsList: ["list", "--kind", "preview"] },
+  { argumentsList: ["list", "--kind", "merge"] },
   { argumentsList: ["inspect"] },
   { argumentsList: ["resolve"] },
   {
@@ -246,146 +271,29 @@ const usageCases = [
       "--update",
       "1",
       "--resolution",
-      "commented",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "preview",
-      "--update",
-      "1",
-      "--resolution",
-      "published",
-      "--commit",
-      "a".repeat(40),
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "instruction",
-      "--update",
-      "1",
-      "--resolution",
-      "published",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "instruction",
-      "--update",
-      "1",
-      "--resolution",
-      "not_published",
-      "--commit",
-      "a".repeat(40),
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "instruction",
-      "--update",
-      "1",
-      "--resolution",
-      "published",
-      "--commit",
-      "abc",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "1",
-      "--resolution",
-      "published",
-      "--commit",
-      "A".repeat(40),
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "1",
-      "--resolution",
-      "not_published",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "1",
-      "--sequence",
-      "1",
-      "--resolution",
-      "not_published",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "1",
-      "--sequence",
-      "1",
-      "--failed-commit",
-      "abc",
-      "--resolution",
-      "not_published",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "instruction",
-      "--update",
-      "1",
-      "--sequence",
-      "1",
-      "--failed-commit",
-      "a".repeat(40),
-      "--resolution",
-      "not_published",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "notice",
-      "--update",
-      "1",
-      "--resolution",
-      "commented",
-    ],
-  },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "notice",
-      "--update",
-      "1",
-      "--resolution",
       "delivered",
+    ],
+  },
+  {
+    argumentsList: [
+      "resolve",
+      "--kind",
+      "instruction",
+      "--update",
+      "1",
+      "--resolution",
+      "published",
+    ],
+  },
+  {
+    argumentsList: [
+      "resolve",
+      "--kind",
+      "instruction",
+      "--update",
+      "1",
+      "--resolution",
+      "not_published",
       "--commit",
       "a".repeat(40),
     ],
@@ -394,17 +302,14 @@ const usageCases = [
     argumentsList: [
       "resolve",
       "--kind",
-      "notice",
+      "instruction",
       "--update",
       "1",
-      "--sequence",
-      "1",
       "--resolution",
-      "resend",
+      "published",
+      "--commit",
+      "abc",
     ],
-  },
-  {
-    argumentsList: ["resolve", "--kind", "notice", "--update", "1"],
   },
   {
     // A published instruction needs the pull request of the publication.
@@ -463,25 +368,7 @@ const usageCases = [
       "5",
     ],
   },
-  {
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "1",
-      "--sequence",
-      "1",
-      "--failed-commit",
-      "a".repeat(40),
-      "--resolution",
-      "published",
-      "--commit",
-      "a".repeat(40),
-      "--pull-request",
-      "5",
-    ],
-  },
+  { argumentsList: ["list", "--pull-request", "5"] },
   {
     argumentsList: [
       "resolve",
@@ -491,27 +378,6 @@ const usageCases = [
       "1",
       "--resolution",
       "delivered",
-      "--pull-request",
-      "5",
-    ],
-  },
-  { argumentsList: ["list", "--pull-request", "5"] },
-  {
-    // The published commit of a repair is a different commit than the failed one.
-    argumentsList: [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "12",
-      "--sequence",
-      "1",
-      "--failed-commit",
-      "a".repeat(40),
-      "--resolution",
-      "published",
-      "--commit",
-      "a".repeat(40),
     ],
   },
 ];
@@ -523,32 +389,4 @@ test("exits with code 2 on every usage error", () => {
     assert.match(result.stderr, /Usage: node commands\/reconcile\/cli\.mjs/u);
     assert.doesNotMatch(result.stderr, /MOUNTAIN_AGENT_/u);
   }
-});
-
-test("exits with code 1 when a repair is not uncertain", (context) => {
-  const directory = temporaryDirectory(context);
-  const state = join(directory, "state");
-  mkdirSync(state);
-
-  const result = runCli(
-    [
-      "resolve",
-      "--kind",
-      "repair",
-      "--update",
-      "12",
-      "--sequence",
-      "1",
-      "--failed-commit",
-      "a".repeat(40),
-      "--resolution",
-      "not_published",
-    ],
-    serviceEnvironment(directory, state),
-  );
-
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /not an uncertain case/u);
-  assert.equal(result.stdout, "");
-  assert.deepEqual(readdirSync(state), []);
 });

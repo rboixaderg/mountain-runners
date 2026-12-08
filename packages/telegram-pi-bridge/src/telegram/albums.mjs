@@ -27,8 +27,8 @@ const defaultMaximumWaitMilliseconds = 5000;
 const maximumPendingGroups = 200;
 const maximumUpdatesPerGroup = 20;
 
-function sessionKeyOf(update) {
-  const message = update.message;
+export function sessionKeyOf(update) {
+  const message = update.message ?? update.callback_query?.message;
   const chatIdentifier = message?.chat?.id;
   const threadIdentifier = message?.message_thread_id;
   if (chatIdentifier === undefined || typeof threadIdentifier !== "number") {
@@ -128,11 +128,6 @@ export class AlbumCollector {
 
   hasPending() {
     return this.#groups.size > 0;
-  }
-
-  /** Whether an album of this session is still waiting. */
-  hasPendingSession(sessionKey) {
-    return this.oldestUpdateIdentifierForSession(sessionKey) !== null;
   }
 
   /** The oldest member of a waiting album of this session, or null. */

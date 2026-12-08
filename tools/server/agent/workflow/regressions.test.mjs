@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { promisify } from "node:util";
 import { test } from "node:test";
 import { runProjectPrompt } from "../runtime/pi-adapter.mjs";
 import {
@@ -24,10 +18,15 @@ import {
   listChangedPaths,
 } from "../repository/worktrees.mjs";
 import { openIdentifierNames } from "../repository/identifiers.mjs";
-import { createProjectRunner } from "./project-runner.mjs";
+import { createResearchReview } from "../repository/research-review.mjs";
+import { createTestProjectRunner } from "./test-support/project-runner.mjs";
 import { SandboxCleanupError } from "../sandbox/errors.mjs";
+import {
+  createGitRepository,
+  git,
+  temporaryDirectory,
+} from "../repository/test-support/git-repository.mjs";
 
-const executeFile = promisify(execFile);
 const limits = {
   executionTimeoutMs: 200,
   sandboxProcessLimit: 64,
@@ -35,44 +34,12 @@ const limits = {
   sandboxCpuCount: 1,
 };
 
-function temporaryDirectory(context) {
-  const directory = realpathSync(
-    mkdtempSync(join(tmpdir(), "mr-agent-regression-")),
-  );
-  context.after(() =>
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    }),
-  );
-  return directory;
-}
-
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
-
 async function repositoryFixture(context) {
-  const directory = temporaryDirectory(context);
-  const origin = join(directory, "origin.git");
-  const repository = join(directory, "repository");
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, repository]);
-  writeFileSync(join(repository, "README.md"), "original\n");
-  await git(repository, ["add", "README.md"]);
-  await git(repository, ["commit", "-m", "chore: initialize"]);
-  await git(repository, ["push", "origin", "main"]);
+  const { directory, repository } = await createGitRepository(
+    context,
+    "mr-agent-regression-",
+    { "README.md": "original\n" },
+  );
   const config = {
     paths: {
       repository,
@@ -83,16 +50,20 @@ async function repositoryFixture(context) {
     model: {
       identifier: "synthetic",
       sandboxImage: "node:24",
-      providerEnvironmentVariables: [],
+      providerEnvironment: {},
     },
     telegram: { botToken: "synthetic-telegram" },
     github: { token: "synthetic-github" },
     limits,
   };
+  const name = openIdentifierNames(config.paths.state).worktreeName("-100:7");
+  createResearchReview({
+    directory: join(config.paths.state, "research-review"),
+  }).ensure(name, { newJob: true });
   const worktree = await ensureSessionWorktree({
     repositoryPath: repository,
     worktreeRoot: config.paths.worktrees,
-    name: openIdentifierNames(config.paths.state).worktreeName("-100:7"),
+    name,
   });
   return { directory, repository, config, worktree };
 }
@@ -132,9 +103,8 @@ test("publishes previous pending work after a question", async (context) => {
   writeFileSync(join(worktree.path, "README.md"), "pending change\n");
   let checks = 0;
   let publications = 0;
-  const runner = createProjectRunner({
+  const runner = createTestProjectRunner({
     config,
-    classifyRequest: async () => ({ kind: "consultation" }),
     runModel: async () => ({ text: "La feina anterior continua pendent." }),
     runChecks: async () => {
       checks += 1;
@@ -168,7 +138,7 @@ test("publishes previous pending work after a question", async (context) => {
 });
 
 test("kills the session containers as well as Pi on a model deadline", async (context) => {
-  const directory = temporaryDirectory(context);
+  const directory = temporaryDirectory(context, "mr-agent-regression-");
   const executable = join(directory, "fake-pi");
   writeFileSync(
     executable,
@@ -181,7 +151,7 @@ test("kills the session containers as well as Pi on a model deadline", async (co
     model: {
       identifier: "synthetic",
       piCommand: executable,
-      providerEnvironmentVariables: [],
+      providerEnvironment: {},
       sandboxImage: "node:24",
     },
     limits,
@@ -206,7 +176,7 @@ test("kills the session containers as well as Pi on a model deadline", async (co
 
 for (const cleanupFails of [false, true]) {
   test(`verifies sandbox cleanup after a settled model turn, with failure=${cleanupFails}`, async (context) => {
-    const directory = temporaryDirectory(context);
+    const directory = temporaryDirectory(context, "mr-agent-regression-");
     const executable = join(directory, "settled-pi");
     writeFileSync(
       executable,
@@ -220,7 +190,7 @@ for (const cleanupFails of [false, true]) {
         model: {
           identifier: "synthetic",
           piCommand: executable,
-          providerEnvironmentVariables: [],
+          providerEnvironment: {},
           sandboxImage: "synthetic:1",
         },
         limits: { ...limits, executionTimeoutMs: 5000 },
@@ -241,26 +211,22 @@ for (const cleanupFails of [false, true]) {
   });
 }
 
-test("uses the default classifier, real profile and RPC wiring before publishing", async (context) => {
+test("runs a message that asks for the preview as one ordinary topic turn with a single Pi call", async (context) => {
   const { directory, config } = await repositoryFixture(context);
   const executable = join(directory, "fake-pi");
+  const calls = join(directory, "pi-calls");
   writeFileSync(
     executable,
     `#!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
-const classification = process.argv.includes("--no-tools");
+fs.appendFileSync(${JSON.stringify(calls)}, "call\\n");
 if (process.env.MOUNTAIN_AGENT_GITHUB_TOKEN || process.env.MOUNTAIN_AGENT_TELEGRAM_BOT_TOKEN) throw new Error("Credential exposed");
 process.stdin.once("data", () => {
-  let text;
-  if (classification) {
-    text = JSON.stringify({kind:"implementation"});
-  } else {
-    const profile = process.env.PI_CODING_AGENT_DIR;
-    if (!fs.existsSync(path.join(profile, "extensions", "sandbox-bash.ts"))) throw new Error("Missing actual profile");
-    fs.writeFileSync(path.join(process.cwd(), "README.md"), "wired change\\n");
-    text = "SUMMARY: fix(agent): verify the real runtime wiring";
-  }
+  const profile = process.env.PI_CODING_AGENT_DIR;
+  if (!fs.existsSync(path.join(profile, "extensions", "sandbox-bash.ts"))) throw new Error("Missing actual profile");
+  fs.writeFileSync(path.join(process.cwd(), "README.md"), "wired change\\n");
+  const text = "SUMMARY: fix(agent): verify the real runtime wiring";
   process.stdout.write(JSON.stringify({type:"message_end",message:{role:"assistant",content:[{type:"text",text}]}}) + "\\n");
   process.stdout.write(JSON.stringify({type:"agent_settled",aborted:false}) + "\\n");
 });
@@ -269,10 +235,10 @@ process.stdin.once("data", () => {
   chmodSync(executable, 0o755);
   config.model.piCommand = executable;
   config.limits.executionTimeoutMs = 5000;
-  const calls = [];
+  const branches = [];
   let cleaned = false;
   let prepared = false;
-  const runner = createProjectRunner({
+  const runner = createTestProjectRunner({
     config,
     executeSandbox: async () => {
       prepared = true;
@@ -285,8 +251,8 @@ process.stdin.once("data", () => {
     runChecks: async ({ worktreePath }) => {
       assert.equal(
         prepared,
-        true,
-        "dependencies must be prepared before the model",
+        false,
+        "dependencies must not be prepared before the model",
       );
       assert.equal(
         cleaned,
@@ -301,7 +267,7 @@ process.stdin.once("data", () => {
     },
     github: {
       async pushBranch({ worktree, branch }) {
-        calls.push(branch);
+        branches.push(branch);
         return { commit: await git(worktree.path, ["rev-parse", "HEAD"]) };
       },
       async ensurePullRequest() {
@@ -315,10 +281,11 @@ process.stdin.once("data", () => {
   const result = await runner({
     updateIdentifier: 13,
     sessionKey: "-100:7",
-    instruction: "Corregeix el README.",
+    instruction: "vull veure la preview",
   });
   assert.equal(result.outcome, "pull_request_created");
-  assert.deepEqual(calls, [
+  assert.equal(readFileSync(calls, "utf8"), "call\n");
+  assert.deepEqual(branches, [
     `fix/agent-verify-the-real-runtime-wiring-${openIdentifierNames(config.paths.state).changeSuffix(13)}`,
   ]);
 });

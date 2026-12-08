@@ -4,6 +4,8 @@
 // request path, so errors never include the request URL or the token. Long
 // polling avoids an inbound port, a domain and webhooks.
 
+import { setTimeout as sleep } from "node:timers/promises";
+
 const defaultBaseUrl = "https://api.telegram.org";
 
 // Strip the trailing slashes of the configured base URL, so every request
@@ -32,11 +34,11 @@ function hasControlCharacter(value) {
 // A request that never answers would hold the admission loop, the CI worker or
 // the download. Every call carries a client deadline that covers the connection
 // and the body read, on top of the caller's stop signal.
-export const defaultRequestTimeoutMilliseconds = 30 * 1000;
+const defaultRequestTimeoutMilliseconds = 30 * 1000;
 
 // getUpdates asks the server to hold the response for `timeout` seconds, so its
 // deadline is that wait plus room for the connection and the body read.
-export const defaultLongPollMarginMilliseconds = 15 * 1000;
+const defaultLongPollMarginMilliseconds = 15 * 1000;
 
 export class TelegramApiError extends Error {
   constructor(method, description) {
@@ -184,13 +186,22 @@ export class TelegramApi {
       throw this.#requestFailure(method, error, bounded);
     }
 
-    if (!payload || payload.ok !== true) {
-      throw new TelegramApiError(
+    if (
+      response.status < 200 ||
+      response.status >= 300 ||
+      payload?.ok !== true
+    ) {
+      const failure = new TelegramApiError(
         method,
         typeof payload?.description === "string"
           ? payload.description
           : `HTTP ${response.status}`,
       );
+      const retryAfter = payload?.parameters?.retry_after;
+      if (response.status === 429 && typeof retryAfter === "number") {
+        failure.retryAfterMilliseconds = retryAfter * 1000;
+      }
+      throw failure;
     }
 
     return payload.result;
@@ -209,7 +220,7 @@ export class TelegramApi {
       {
         offset,
         timeout: timeoutSeconds,
-        allowed_updates: ["message"],
+        allowed_updates: ["message", "callback_query"],
       },
       {
         signal,
@@ -279,15 +290,74 @@ export class TelegramApi {
     );
   }
 
-  async sendMessage({ chatIdentifier, messageThreadIdentifier, text, signal }) {
+  async answerCallbackQuery({ callbackIdentifier, text, signal }) {
     return this.#call(
-      "sendMessage",
+      "answerCallbackQuery",
+      { callback_query_id: callbackIdentifier, text },
+      {
+        signal,
+        timeoutMilliseconds: Math.min(3000, this.#requestTimeoutMilliseconds),
+      },
+    );
+  }
+
+  async editMessageReplyMarkup({
+    chatIdentifier,
+    messageIdentifier,
+    replyMarkup,
+    signal,
+  }) {
+    return this.#call(
+      "editMessageReplyMarkup",
       {
         chat_id: chatIdentifier,
-        message_thread_id: messageThreadIdentifier,
-        text,
+        message_id: messageIdentifier,
+        reply_markup: replyMarkup,
       },
-      { signal },
+      {
+        signal,
+        timeoutMilliseconds: Math.min(3000, this.#requestTimeoutMilliseconds),
+      },
     );
+  }
+
+  /**
+   * A rate-limited send is repeated once after the wait Telegram asks for, when
+   * that wait fits in the deadline shared by both attempts.
+   */
+  async sendMessage({
+    chatIdentifier,
+    messageThreadIdentifier,
+    text,
+    disableLinkPreview,
+    replyMarkup,
+    signal,
+  }) {
+    const body = {
+      chat_id: chatIdentifier,
+      message_thread_id: messageThreadIdentifier,
+      text,
+      ...(replyMarkup === undefined ? {} : { reply_markup: replyMarkup }),
+      ...(disableLinkPreview === true
+        ? { link_preview_options: { is_disabled: true } }
+        : {}),
+    };
+    const deadline = Date.now() + this.#requestTimeoutMilliseconds;
+    try {
+      return await this.#call("sendMessage", body, { signal });
+    } catch (error) {
+      const waitMilliseconds = error.retryAfterMilliseconds;
+      if (
+        waitMilliseconds === undefined ||
+        waitMilliseconds >= deadline - Date.now()
+      ) {
+        throw error;
+      }
+      await sleep(waitMilliseconds, undefined, { signal });
+      return this.#call("sendMessage", body, {
+        signal,
+        timeoutMilliseconds: Math.max(0, deadline - Date.now()),
+      });
+    }
   }
 }

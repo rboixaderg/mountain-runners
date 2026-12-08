@@ -1,19 +1,17 @@
 # telegram-pi-bridge
 
-Biblioteca ESM per connectar temes d'un grup privat de Telegram amb sessions de
+Mòdul intern ESM per connectar temes d'un grup privat de Telegram amb sessions de
 Pi. No necessita GitHub, Git, Docker, Astro ni dependències npm. Usa `fetch`,
 processos de Node i `node:sqlite`.
 
-El paquet és MIT i es pot copiar a un repositori independent. Encara no s'ha
-publicat a npm ni s'ha creat un repositori remot propi. `private: true` impedeix
-una publicació accidental; el nom i la distribució pública requereixen una
-revisió i aprovació explícites. No és un servei validat per a producció.
+L'únic consumidor és [l'agent](../../tools/server/agent/README.md). Mentre no n'hi
+hagi un segon, no es publica ni es distribueix per separat. La llicència és a
+[`LICENSE`](LICENSE).
 
 ## Peces i límits
 
 ```text
 src/
-├── index.mjs              API agregada, amb tots els mòduls
 ├── telegram/
 │   ├── index.mjs          entrada /telegram
 │   ├── api.mjs            client mínim de la Bot API
@@ -24,8 +22,7 @@ src/
 ├── sessions/
 │   ├── index.mjs          entrada /sessions
 │   ├── identity.mjs       tema de Telegram → identificador de sessió
-│   ├── queue.mjs          SQLite, deduplicació, ordre, offset i traça
-│   └── trace-reader.mjs   consulta de només lectura de la traça
+│   └── queue.mjs          SQLite, deduplicació, ordre, offset i traça
 └── pi/
     └── rpc.mjs            procés Pi i protocol JSONL
 ```
@@ -71,26 +68,19 @@ import { runPiPrompt } from "telegram-pi-bridge/pi";
 
 `/pi` no carrega Telegram ni SQLite. `/telegram` no carrega Pi ni SQLite;
 rep la cua i el callback d'execució de l'aplicació. `/sessions` carrega SQLite,
-però no Telegram ni Pi. L'entrada arrel `telegram-pi-bridge` conserva totes
-les exportacions i carrega tots els mòduls, inclòs SQLite.
+però no Telegram ni Pi.
 
-| Exportació                                                                | Responsabilitat                                                                                                            |
-| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `TelegramApi`, `TelegramApiError`                                         | `getMe`, `getUpdates`, `getChatMember`, `sendMessage`, `getFile` i `downloadFile`; errors de transport sense URL amb token |
-| `TelegramFileTooLargeError`                                               | Descàrrega aturada pel límit de bytes, amb la mida coneguda perquè el refús la pugui dir                                   |
-| `AdmissionQueue`                                                          | Cua duradora SQLite amb límit de pendents i una execució global                                                            |
-| `readTraceEntries`                                                        | Consulta de només lectura de la traça privada; `parseTraceFilters` valida els filtres i llança `TraceQueryInputError`      |
-| `AgentBridge`                                                             | Connecta transport, comprovació de membres, cua, callback d'execució i treball propi de l'aplicació quan la cua és buida   |
-| `parseSessionKey`, `sessionIdentifier`                                    | Identitat estable a partir de grup i tema                                                                                  |
-| `runPiPrompt`, `buildPiArguments`                                         | Torn RPC, arguments explícits de Pi i `onPromptSent` per saber si el prompt s'ha escrit                                    |
-| `defaultBridgeMessages`                                                   | Missatges operatius en anglès; l'aplicació pot substituir-los                                                              |
-| `instructionExcerpt`                                                      | Retall d'una línia de la instrucció per al missatge de recepció                                                            |
-| `acceptedImageDocuments`, `attachmentOrigins`, `attachmentRefusalReasons` | Contracte de les imatges: tipus, extensions, MIME i origen (`message` o `reply`)                                           |
-| `maximumAttachmentBytes`, `maximumImagesPerInstruction`                   | Límit d'entrada de 20 MB i cinc imatges per missatge o àlbum                                                               |
-| `imageDocumentRefusal`, `imageDocumentAttachment`                         | Refús d'un document declarat i descripció duradora de l'adjunt admès                                                       |
-| `largestPhotoSize`, `photoRefusal`, `photoAttachment`                     | Mida més gran d'una foto comprimida, refús per mida i descripció duradora com a JPEG                                       |
-| `classifyInstruction`, `classifyAlbum`, `isAlbumMember`, `AlbumCollector` | Classificació d'un missatge o d'un àlbum, detecció de membres d'àlbum i espera acotada abans d'admetre'l                   |
-| `declaredImageDocument`, `fileNameExtension`, `attachmentMegabytes`       | Confronament del nom i el MIME declarats, extensió del nom i format llegible de la mida                                    |
+| Exportació                                                                      | Responsabilitat                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TelegramApi`, `TelegramFileTooLargeError`                                      | `getMe`, `getUpdates`, `getChatMember`, `sendMessage`, `answerCallbackQuery`, `editMessageReplyMarkup`, `getFile` i `downloadFile`, amb errors de transport sense URL amb token; descàrrega aturada pel límit de bytes, amb la mida coneguda perquè el refús la pugui dir |
+| `AdmissionQueue`                                                                | Cua duradora SQLite amb límit de pendents i una execució global                                                                                                                                                                                                           |
+| `AgentBridge`                                                                   | Connecta transport, comprovació de membres, cua, callback d'execució i treball propi de l'aplicació quan la cua és buida                                                                                                                                                  |
+| `verifyMembership`                                                              | Comprova que un autor continua sent membre del grup                                                                                                                                                                                                                       |
+| `parseSessionKey`, `sessionIdentifier`                                          | Identitat estable a partir de grup i tema                                                                                                                                                                                                                                 |
+| `runPiPrompt`, `PiRunError`                                                     | Torn RPC amb arguments explícits de Pi, `onPromptSent` per saber si el prompt s'ha escrit i errors tipats amb metadades de sortida                                                                                                                                        |
+| `acceptedImageDocuments`, `attachmentRefusalReasons`, `attachmentRefusalDetail` | Contracte de les imatges: tipus, extensions i MIME, motius de refús i detall per a la traça                                                                                                                                                                               |
+| `maximumAttachmentBytes`                                                        | Límit d'entrada de 20 MB per imatge                                                                                                                                                                                                                                       |
+| `fileNameExtension`, `attachmentMegabytes`                                      | Extensió del nom i format llegible de la mida                                                                                                                                                                                                                             |
 
 ### Pont de Telegram
 
@@ -123,6 +113,26 @@ termini esgotat denega la instrucció, i una aturada la deixa sense consumir, de
 manera que l'offset de Telegram no avança. Els
 autors anònims, reenviaments i missatges fora del tema no s'admeten.
 
+El pont llegeix `message` i `callback_query` (`allowed_updates`) i deduplica les
+dues menes d'actualització pel seu `update_id` a la cua, encara que el procés es
+reiniciï. Un clic només s'accepta si ve d'una persona verificada del grup, si és
+sobre un missatge escrit pel bot en un tema i si porta un `callback_data` de com a
+més 64 bytes. Cada clic admes rep sempre `answerCallbackQuery` dins d'un termini
+acotat (3 s) amb un text sense dades internes, també quan es refusa, i la cua el
+desa amb `instruction: ""` i `callbackData`. Una aturada del procés deixa el clic
+sense consumir, com un missatge.
+
+`callbackRefusal({ updateIdentifier, messageIdentifier, sessionKey,
+authorIdentifier, callbackData })` és opcional i s'executa després de comprovar la
+pertinença i abans d'admetre el clic. Si retorna un text, el pont respon
+privatament amb aquell text i no encua res: el clic no ocupa la cua ni arriba al
+callback d'execució. És el lloc per refusar un botó desconegut, un clic d'una
+altra persona o una pregunta que ja no és vigent. Un clic admès no compta com a
+feina del tema: `hasOtherInstructions` admet `ignoringCallbacks` perquè un clic
+repetit no bloquegi l'autorització que ell mateix inicia.
+`hasInterveningInstructions` admet `ignoringRejectedCallbacks` per excloure els
+clics que la cua ha rebutjat. L'opció no exclou els missatges rebutjats.
+
 S'admeten les fotos comprimides de Telegram i els documents JPEG, PNG i WebP.
 D'una foto es pren la mida més gran, que Telegram envia com a JPEG. El límit
 d'entrada és de 20 MB, el màxim de descàrrega de la Bot API: la mida declarada
@@ -141,17 +151,32 @@ avís. Mentre un àlbum espera, l'offset de Telegram no avança més enllà de l
 imatge, així que un reinici torna a llegir el grup; la cua deduplica el que ja
 s'havia admès. La reentrega d'un membre ja recollit no reinicia l'espera: el
 termini comença amb el grup i un membre nou només el pot allargar fins a un
-màxim absolut. Els missatges d'altres sessions s'admeten sense esperar; els de
-la mateixa sessió esperen darrere l'àlbum per conservar l'ordre.
+màxim absolut. Un àlbum vençut només s'admet després de llegir un lot, de manera
+que inclou les imatges arribades durant una feina lenta entre dos lots. Una
+actualització o un àlbum només es donen per processats quan l'admissió ha
+acabat: si llança una excepció (per exemple, amb la base de dades ocupada), una
+consulta posterior ho torna a intentar. Si l'excepció arriba quan la instrucció
+ja és a la cua, el nou intent la tracta com a duplicada i no n'envia l'avís de
+recepció. Els missatges d'altres sessions s'admeten sense esperar; els
+posteriors a un àlbum de la mateixa sessió l'esperen per conservar l'ordre.
 
 Un tema comparteix sessió entre els membres. El bot respon amb el resultat,
-limitat a 4.000 caràcters; no publica passos intermedis ni fa streaming. Les
-instruccions es dedupliquen per update i s'executen en ordre. El polling i
-l'execució són seqüencials; no hi ha un canal de cancel·lació per missatges
-mentre el callback treballa. El `signal` del procés sí que arriba al callback.
+limitat a 4.000 caràcters sense partir cap parell de substitució; no publica
+passos intermedis ni fa streaming. Les instruccions es dedupliquen per update i
+s'executen en ordre. `run()` executa dos bucles concurrents. El bucle de
+recepció llegeix Telegram, verifica la pertinença, admet la instrucció a la cua
+i envia l'avís de recepció, també mentre una instrucció s'executa. El bucle
+d'execució és l'únic que crida `executeNext()` i `runWhenIdle`: executa una sola
+instrucció a la vegada, en ordre FIFO, i la feina en repòs només quan la cua és
+buida. Després de cada consulta a Telegram, el bucle de recepció desperta el
+bucle d'execució. Un `signal` avortat atura els dos bucles. No hi ha un canal de
+cancel·lació per missatges mentre el callback treballa. El `signal` del procés
+sí que arriba al callback.
 `isBlocked()` indica si hi ha una instrucció en execució o amb un resultat extern
 desconegut. Un consumidor que faci feina externa pròpia ha de consultar-lo abans
-de començar-ne.
+de començar-ne. `hasPendingInstructions()` indica si hi ha instruccions admeses
+que encara esperen torn: com que el polling continua durant una execució, la
+feina en repòs que modifica worktrees també l'ha de consultar.
 
 Una cua bloquejada per incertesa refusa les instruccions noves amb un avís.
 `admit()` retorna `rejected_blocked` i les desa com a refusades. Les instruccions
@@ -185,7 +210,9 @@ conegui l'efecte. Un error es registra com a `service_report_failed` i no
 impedeix la resposta.
 
 Els missatges es poden substituir parcialment amb
-`messages: { acknowledgement, queueFull, queueBlocked, membershipUnavailable, unknownResult, attachmentUnsupported, attachmentInvalidPhoto, attachmentTooLarge, attachmentTooManyImages }`.
+`messages: { acknowledgement, callbackDenied, queueFull, queueBlocked, membershipUnavailable, unknownResult, attachmentUnsupported, attachmentInvalidPhoto, attachmentTooLarge, attachmentTooManyImages }`.
+`callbackDenied` és l'avís privat d'un clic que el transport no pot atribuir o
+d'una persona sense pertinença verificada.
 `acknowledgement` és una funció que rep el retall d'una línia de la instrucció,
 `attachmentTooLarge` rep la mida en MB, `attachmentTooManyImages` el nombre
 d'imatges i la resta són cadenes. La recepció s'envia només quan la instrucció ja és duradora
@@ -198,6 +225,16 @@ combinat amb el senyal del procés: 30 s per defecte
 més 15 s de marge (`longPollMarginMilliseconds`). Un termini esgotat és un
 `TelegramApiError` sense URL ni token; una aturada del procés continua com a
 `AbortError`.
+
+Davant un 429 amb `retry_after`, `sendMessage` espera i ho torna a provar una
+sola vegada, si l'espera cap dins del termini compartit pels dos intents; una
+aturada del procés també talla l'espera. Si no, l'error es propaga.
+
+`TelegramApi.sendMessage` admet `disableLinkPreview: true` per enviar un enllaç
+sense que Telegram en generi una previsualització, i `replyMarkup` per adjuntar
+un teclat de botons. `answerCallbackQuery` respon un clic i
+`editMessageReplyMarkup` canvia o retira el teclat d'un missatge; totes dues
+tenen un termini de 3 s com a màxim.
 
 ### Torn de Pi
 
@@ -225,18 +262,27 @@ Pi relaciona també la sessió amb `cwd`: mantén el directori estable per tema 
 vols reprendre l'historial.
 
 `images` és opcional i s'escriu al registre `prompt` del protocol RPC. El
-transport no neteja ni valida la imatge: el consumidor hi envia només imatges ja
-reduïdes, sense metadades i amb un total màxim de 8 MB per prompt. La resta es
-queda al magatzem del tema i el model la pot mirar amb una eina.
+consumidor prepara les imatges i en limita la mida. El transport les transmet
+sense netejar-les, validar-les ni aplicar-hi cap límit de mida.
 
 El valor retornat inclou `text`, `timedOut` i `stderr`; pot incloure `aborted`
-o `handled`. El client espera `agent_settled`, no només `agent_end`. Un prompt
-refusat es rebutja i un prompt gestionat per una comanda retorna sense esperar
-un torn inexistent. Els missatges de l'assistent es separen amb dos salts de
+o `handled`. El client espera `agent_settled`, no només `agent_end`. Una
+resposta RPC amb `success: false` (el prompt refusat o un altre error, com
+`parse`) rebutja la crida, i un prompt gestionat per una comanda retorna sense
+esperar un torn inexistent. Els missatges de l'assistent es separen amb dos salts de
 línia. El timeout per defecte és de 30 minuts. La sortida conjunta de stdout i
-stderr té un límit d'1 MiB per torn, inclòs JSONL incomplet o no vàlid. Un excés
+stderr en streaming té un límit de 16 MiB per torn, amb límits de memòria
+acotats a 2 MiB per línia de stdout, 1 MiB per a stderr i 1 MiB per al text
+acumulat de l'assistent, inclòs JSONL incomplet o no vàlid. Els registres que
+repeteixen missatges sencers, amb les imatges en base64 (`message_start`,
+`message_end` de l'usuari o d'una eina, `tool_execution_end`, `turn_end` i
+`agent_end`), es descarten a mesura que arriben: no es desen ni compten per a
+cap límit. Un excés
 mata el procés, espera que es tanqui i executa `onInterrupted` abans de rebutjar
-la crida; no retorna una resposta parcial com si fos completa.
+la crida amb `PiRunError` (`diagnostics: { reason: "output_limit" }`); no retorna
+una resposta parcial com si fos completa. Si Pi surt abans d'emetre
+`agent_settled`, la crida es rebutja amb `PiRunError` i
+`diagnostics: { reason: "premature_exit", exitCode, signal }`.
 
 `onPromptSent` és opcional i s'executa una sola vegada, immediatament abans
 d'escriure el prompt a l'entrada de Pi. És el fet que permet al consumidor
@@ -261,42 +307,13 @@ contenidors o treball remot. La biblioteca no implementa un sandbox: activar
 eines de fitxers o shell natives de Pi dona els permisos del procés a aquestes
 eines. Les extensions també executen codi al host.
 
-## Exemple executable sense eines
+## Proves
 
-`examples/conversation.mjs` connecta el pont amb Pi sense repositori, GitHub ni
-Docker. Desa cada tema en una sessió estable i no habilita eines del model.
-Abans d'executar-lo, configura aquestes variables fora del repositori:
-
-| Variable                      | Valor requerit                                                                  |
-| ----------------------------- | ------------------------------------------------------------------------------- |
-| `TELEGRAM_BOT_TOKEN`          | Credencial del bot                                                              |
-| `TELEGRAM_GROUP_ID`           | Identificador del grup privat                                                   |
-| `TELEGRAM_BOT_USERNAME`       | Nom del bot, sense `@`                                                          |
-| `BRIDGE_STATE_DIRECTORY`      | Directori privat d'estat, perfils i sessions                                    |
-| `PI_MODEL`                    | Model i proveïdor configurats a Pi                                              |
-| `PI_COMMAND`                  | Opcional, executable de Pi; per defecte `pi`                                    |
-| `MODEL_ENVIRONMENT_VARIABLES` | Noms separats per comes de les variables del proveïdor que es poden passar a Pi |
+Des de l'arrel del repositori:
 
 ```sh
-node examples/conversation.mjs
-```
-
-El token de Telegram no es passa a Pi. El contingut de les instruccions i
-l'historial sí que poden arribar al proveïdor del model. Defineix els permisos,
-la retenció, les còpies i la revocació abans d'usar converses reals.
-
-## Proves i empaquetat local
-
-Des d'aquest directori, també si s'ha copiat fora del repositori original:
-
-```sh
-node --test "test/**/*.test.mjs"
-pnpm pack --pack-destination /tmp
+pnpm --filter telegram-pi-bridge test
 ```
 
 Les proves carreguen cada entrada en un procés nou amb les dependències dels
-altres mòduls bloquejades. No cal instal·lar dependències ni construir el paquet.
-El tarball conté l'API,
-els mòduls, l'exemple, aquest README i la llicència. No conté proves, sessions,
-credencials ni codi de l'aplicació consumidora. Empaquetar-lo localment no el
-publica a cap registre.
+altres mòduls bloquejades.

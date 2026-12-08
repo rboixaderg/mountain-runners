@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -11,64 +12,141 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import { GitHubTrust, PublishRefusedError } from "./github.mjs";
+import {
+  GitHubTrust,
+  PublicationBaseChangedError,
+  PublishRefusedError,
+} from "./github.mjs";
+import { PublicationRuleError } from "./secret-scan.mjs";
 import { GitInterruptedError, primaryRepository } from "./trusted-git.mjs";
 import { createBranch, ensureSessionWorktree } from "./worktrees.mjs";
+import {
+  createGitRepository,
+  git,
+  useGitHubRemote,
+} from "./test-support/git-repository.mjs";
 
 const executeFile = promisify(execFile);
 const repository = "rboixaderg/mountain-runners";
 const githubToken = "ghp_synthetic_token_for_tests";
 const branch = "feat/phase-8-t8.3-telegram-bridge";
 
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
+test("research approval pushes only its SHA with a lease and refuses changed HEAD", async (context) => {
+  const { directory } = fakeGitFixture(context);
+  const headPath = join(directory, "head");
+  const pushPath = join(directory, "push-arguments");
+  const remotePath = join(directory, "remote-head");
+  const commit = "a".repeat(40);
+  const base = "b".repeat(40);
+  const expectedHead = "c".repeat(40);
+  writeFileSync(headPath, commit);
+  writeFileSync(remotePath, expectedHead);
+  writeFileSync(
+    join(directory, "git"),
+    [
+      "#!/bin/sh",
+      'case " $* " in',
+      `  *" config --get remote.origin.url "*) printf '%s\\n' "https://github.com/${repository}.git" ;;`,
+      `  *" rev-parse HEAD "*) cat "${headPath}" ;;`,
+      `  *" rev-parse origin/main "*) printf '%s\\n' "${base}" ;;`,
+      '  *" merge-base --is-ancestor "*) exit 0 ;;',
+      '  *" rev-list "*) exit 0 ;;',
+      `  *" push "*) printf '%s\\n' "$*" > "${pushPath}"; test "$(cat "${remotePath}")" = "${expectedHead}" || exit 1 ;;`,
+      "  *) exit 0 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const worktree = primaryRepository(directory);
+  const approved = {
+    repository,
+    branch,
+    worktreePath: worktree.path,
+    gitDirectory: worktree.gitDirectory,
+    commit,
+    base,
+    expectedHead,
+  };
+  const result = await trust().pushBranch({ worktree, branch, approved });
+  assert.equal(result.commit, commit);
+  const argumentsList = readFileSync(pushPath, "utf8");
+  assert.match(
+    argumentsList,
+    new RegExp(`--force-with-lease=refs/heads/${branch}:${expectedHead}`, "u"),
+  );
+  assert.match(
+    argumentsList,
+    new RegExp(`${commit}:refs/heads/${branch}`, "u"),
+  );
+  rmSync(pushPath);
+  writeFileSync(headPath, "d".repeat(40));
+  await assert.rejects(
+    trust().pushBranch({ worktree, branch, approved }),
+    PublishRefusedError,
+  );
+  assert.equal(existsSync(pushPath), false);
+  writeFileSync(headPath, commit);
+  writeFileSync(remotePath, "e".repeat(40));
+  await assert.rejects(trust().pushBranch({ worktree, branch, approved }));
+  assert.equal(readFileSync(remotePath, "utf8"), "e".repeat(40));
+});
+
+test("research candidate pins the remote ref and does not turn remote errors into absence", async (context) => {
+  const { directory } = fakeGitFixture(context);
+  const commit = "a".repeat(40);
+  const base = "b".repeat(40);
+  const remote = "c".repeat(40);
+  writeFileSync(
+    join(directory, "git"),
+    [
+      "#!/bin/sh",
+      'case " $* " in',
+      `  *" config --get remote.origin.url "*) printf '%s\\n' "https://github.com/${repository}.git" ;;`,
+      `  *" rev-parse HEAD "*) printf '%s\\n' "${commit}" ;;`,
+      `  *" rev-parse origin/main "*) printf '%s\\n' "${base}" ;;`,
+      "  *) exit 1 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const worktree = primaryRepository(directory);
+  let status = 200;
+  const calls = [];
+  const github = trust({
+    fetchImpl: async (url, options) => {
+      calls.push({ url, method: options.method });
+      return {
+        ok: status === 200,
+        status,
+        json: async () => ({ object: { sha: remote } }),
+      };
+    },
+  });
+  const parameters = { worktree, branch, title: "title", body: "body" };
+  const candidate = await github.researchCandidate(parameters);
+  assert.equal(candidate.expectedHead, remote);
+  assert.equal(candidate.commit, commit);
+  assert.equal(candidate.base, base);
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["GET"],
+  );
+  status = 404;
+  assert.equal((await github.researchCandidate(parameters)).expectedHead, null);
+  status = 500;
+  await assert.rejects(github.researchCandidate(parameters), /HTTP 500/u);
+});
 
 async function repositoryFixture(context) {
-  const directory = mkdtempSync(join(tmpdir(), "mr-agent-github-"));
-  context.after(() =>
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    }),
-  );
-
-  const origin = join(directory, "origin.git");
-  const clone = join(directory, "repository");
+  const paths = await createGitRepository(context, "mr-agent-github-", {
+    "README.md": "synthetic\n",
+    ".github/workflows/trusted.yml": "synthetic baseline workflow\n",
+  });
+  await useGitHubRemote(paths, repository);
+  const { directory, origin, repository: clone } = paths;
   const worktreeRoot = join(directory, "worktrees");
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, clone]);
-  writeFileSync(join(clone, "README.md"), "synthetic\n");
-  mkdirSync(join(clone, ".github", "workflows"), { recursive: true });
-  writeFileSync(
-    join(clone, ".github", "workflows", "trusted.yml"),
-    "synthetic baseline workflow\n",
-  );
-  await git(clone, ["add", "--all"]);
-  await git(clone, ["commit", "-m", "chore: initial"]);
-  await git(clone, ["push", "origin", "main"]);
-  await git(clone, [
-    "remote",
-    "set-url",
-    "origin",
-    `https://github.com/${repository}.git`,
-  ]);
-  await git(clone, [
-    "config",
-    `url.${origin}.insteadOf`,
-    `https://github.com/${repository}.git`,
-  ]);
   return { directory, origin, clone, worktreeRoot };
 }
 
@@ -160,6 +238,106 @@ test("pushes a work branch and returns its commit", async (context) => {
 
   assert.equal(result.branch, branch);
   assert.equal(result.commit, await git(origin, ["rev-parse", branch]));
+});
+
+test("a validated publication stops before pushing when main advanced", async (context) => {
+  const { origin, clone, worktreeRoot } = await repositoryFixture(context);
+  const worktree = await branchWorktree({
+    repository: clone,
+    worktreeRoot,
+    branch,
+    name: "topic-stale-base",
+  });
+  const base = (await git(clone, ["rev-parse", "origin/main"])).trim();
+  writeFileSync(join(worktree.path, "change.txt"), "canvi\n");
+  await git(worktree.path, ["add", "change.txt"]);
+  await git(worktree.path, ["commit", "-m", "feat: synthetic change"]);
+  const commit = (await git(worktree.path, ["rev-parse", "HEAD"])).trim();
+  const component = trust({
+    async fetchImpl(url, options) {
+      assert.equal(options.method, "GET");
+      assert.equal(
+        url,
+        `https://api.github.com/repos/${repository}/git/ref/heads/main`,
+      );
+      return {
+        ok: true,
+        json: async () => ({ object: { sha: "b".repeat(40) } }),
+      };
+    },
+  });
+  let pushStarted = false;
+  await assert.rejects(
+    component.pushBranch({
+      worktree,
+      branch,
+      validated: { commit, base },
+      onPublicationStarted: () => {
+        pushStarted = true;
+      },
+    }),
+    PublicationBaseChangedError,
+  );
+  assert.equal(pushStarted, false);
+  await assert.rejects(
+    git(origin, ["show-ref", "--verify", `refs/heads/${branch}`]),
+  );
+});
+
+test("a validated publication rejects a changed remote head even if the push would fast-forward", async (context) => {
+  const { origin, clone, worktreeRoot } = await repositoryFixture(context);
+  const worktree = await branchWorktree({
+    repository: clone,
+    worktreeRoot,
+    branch,
+    name: "topic-raced-head",
+  });
+  const base = (await git(clone, ["rev-parse", "origin/main"])).trim();
+  await git(worktree.path, [
+    "commit",
+    "--allow-empty",
+    "-m",
+    "feat: concurrent work",
+  ]);
+  const concurrent = (await git(worktree.path, ["rev-parse", "HEAD"])).trim();
+  await git(worktree.path, [
+    "push",
+    "origin",
+    `${concurrent}:refs/heads/${branch}`,
+  ]);
+  await git(worktree.path, [
+    "commit",
+    "--allow-empty",
+    "-m",
+    "feat: validated work",
+  ]);
+  const commit = (await git(worktree.path, ["rev-parse", "HEAD"])).trim();
+  const component = trust({
+    async fetchImpl() {
+      return { ok: true, json: async () => ({ object: { sha: base } }) };
+    },
+  });
+
+  const validated = { commit, base };
+  await assert.rejects(
+    component.pushBranch({ worktree, branch, validated, expectedHead: base }),
+    /stale info/u,
+  );
+  assert.equal(
+    (await git(origin, ["rev-parse", `refs/heads/${branch}`])).trim(),
+    concurrent,
+  );
+
+  await component.pushBranch({
+    worktree,
+    branch,
+    validated,
+    expectedHead: concurrent,
+  });
+  assert.equal(
+    (await git(origin, ["rev-parse", `refs/heads/${branch}`])).trim(),
+    commit,
+  );
 });
 
 test("does not publish uninspected tags even when followTags is configured", async (context) => {
@@ -286,10 +464,12 @@ for (const protectedPath of [
     ]);
     await git(worktree.path, ["rm", protectedPath]);
     await git(worktree.path, ["commit", "-m", "test: remove protected path"]);
-    await assert.rejects(
-      trust().pushBranch({ worktree, branch }),
-      PublishRefusedError,
-    );
+    await assert.rejects(trust().pushBranch({ worktree, branch }), (error) => {
+      assert.ok(error instanceof PublishRefusedError);
+      assert.ok(error.cause instanceof PublicationRuleError);
+      assert.ok(error.cause.message.includes(JSON.stringify(protectedPath)));
+      return true;
+    });
     await assert.rejects(git(origin, ["rev-parse", branch]));
   });
 }
@@ -430,6 +610,33 @@ test("refuses a published history that contains an attachment path", async (cont
   await git(worktree.path, ["commit", "-m", "test: remove the attachment"]);
   await assert.rejects(trust().pushBranch({ worktree, branch }), {
     message: /attachment directory path/u,
+  });
+  await assert.rejects(git(origin, ["rev-parse", branch]));
+});
+
+test("refuses a published history that records a nested repository", async (context) => {
+  const { origin, clone, worktreeRoot } = await repositoryFixture(context);
+  const worktree = await branchWorktree({
+    repository: clone,
+    worktreeRoot,
+    branch,
+    name: "topic-gitlink",
+  });
+  const head = await git(worktree.path, ["rev-parse", "HEAD"]);
+  await git(worktree.path, [
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${head},nested`,
+  ]);
+  await git(worktree.path, ["commit", "-m", "test: record a gitlink"]);
+  await git(worktree.path, ["rm", "--cached", "--quiet", "nested"]);
+  await git(worktree.path, ["commit", "-m", "test: drop the gitlink"]);
+
+  await assert.rejects(trust().pushBranch({ worktree, branch }), (error) => {
+    assert.ok(error instanceof PublishRefusedError);
+    assert.match(error.message, /nested repository or submodule/u);
+    return true;
   });
   await assert.rejects(git(origin, ["rev-parse", branch]));
 });
@@ -694,12 +901,6 @@ test("reports a pull request API failure without exposing the token", async () =
   );
 });
 
-test("rejects a base branch other than main at construction", () => {
-  assert.throws(() => trust({ baseBranch: "develop" }), {
-    message: /main base branch/u,
-  });
-});
-
 test("rejects an invalid branch before calling the API", async () => {
   const calls = [];
   const component = trust({
@@ -718,34 +919,6 @@ test("rejects an invalid branch before calling the API", async () => {
   assert.deepEqual(calls, []);
 });
 
-test("reads the authenticated login with a read-only request", async () => {
-  const calls = [];
-  const component = trust({
-    fetchImpl: async (url, options) => {
-      calls.push({ url, options });
-      return { ok: true, json: async () => ({ login: "mountain-agent-bot" }) };
-    },
-  });
-
-  const login = await component.getAuthenticatedLogin();
-
-  assert.equal(login, "mountain-agent-bot");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, "https://api.github.com/user");
-  assert.equal(calls[0].options.method, "GET");
-  assert.equal(calls[0].options.headers.authorization, `Bearer ${githubToken}`);
-});
-
-test("refuses an invalid authenticated user response", async () => {
-  const component = trust({
-    fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
-  });
-
-  await assert.rejects(component.getAuthenticatedLogin(), {
-    message: /invalid user response/u,
-  });
-});
-
 test("exposes only the approved GitHub operations", () => {
   const publicOperations = Object.getOwnPropertyNames(GitHubTrust.prototype)
     .filter((name) => name !== "constructor")
@@ -755,18 +928,15 @@ test("exposes only the approved GitHub operations", () => {
     "addPreviewLabel",
     "ensurePullRequest",
     "findOpenPullRequest",
-    "getAuthenticatedLogin",
-    "getCheckRunJob",
+    "getChangedPaths",
     "getCommitCheckRuns",
     "getCommitStatuses",
     "getPullRequest",
-    "getWorkflowJob",
-    "getWorkflowJobLog",
-    "getWorkflowRun",
+    "getTreeModes",
     "listIssueComments",
     "mergePullRequest",
     "pushBranch",
-    "rerunFailedJobs",
+    "researchCandidate",
   ]);
 });
 
@@ -828,22 +998,6 @@ test("redacts the token from the message and the stack of a failed Git read", as
 
   assert.equal(failure.message.includes(githubToken), false);
   assert.equal(String(failure.stack).includes(githubToken), false);
-});
-
-test("rejects an unreadable comment bound before reading GitHub", async () => {
-  const requests = [];
-  const component = trust({
-    fetchImpl: async (url) => {
-      requests.push(url);
-      return { ok: true, json: async () => [] };
-    },
-  });
-
-  await assert.rejects(
-    component.listIssueComments({ number: 123, since: "not a timestamp" }),
-    /ISO timestamp/u,
-  );
-  assert.deepEqual(requests, []);
 });
 
 test("never reduces an invalid pull request list to a real pull request", async () => {

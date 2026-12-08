@@ -3,26 +3,20 @@
 ## Estat Actual
 
 El repositori conté un workspace pnpm i una aplicació Astro estàtica a
-`apps/web`, implementada fins a la fase 4. Integra TypeScript estricte,
-Tailwind, Paraglide, Content Collections amb Zod, SEO tècnic, proves Vitest i
-Playwright i workflows de qualitat i seguretat.
+`apps/web`. Integra TypeScript estricte, Tailwind, Paraglide, Content Collections
+amb Zod, SEO tècnic, proves Vitest i Playwright i workflows de qualitat i
+seguretat.
 
-Les col·leccions registrades (`schools`, `events`, `entities`, `documents`,
-`externalActions`, `contact` i `posts`) passen per YAML restringit i una capa central de
-publicació. Aquesta branca inclou 75 rutes canòniques, 27 en català i 24 en cada altre idioma, més la
-redirecció arrel, la 404 global, `robots.txt`, el sitemap, `/llms.txt` i els
-recursos públics validats. Les dades de contacte es mostren al prepeu compartit
-i a les pàgines legals; la pàgina de Contacte creada a la fase 3 es va retirar a
-la T4.4.
+Les col·leccions passen per YAML restringit i una capa central de publicació.
+Consulta el [model de contingut](content-model.md) per veure les col·leccions i
+els criteris de publicació. Les dades de contacte es mostren al prepeu compartit
+i a les pàgines legals.
 
-`posts` disposa d'esquema, hubs i detalls i seleccions explícites pública i de
-preview. La notícia del local i els dos articles de blog estan marcats per
-publicar amb aprovació editorial del 8 d'octubre de 2026, només en català.
-Els esborranys de prova continuen aïllats del build públic. Els posts no modifiquen el catàleg públic de les altres col·leccions. Les cobertes
-seleccionades es renderitzen amb derivades WebP. Els
-constructors oficials fixen `PUBLIC_PREVIEW=false` per a producció i `true` per
-a preview, rebutjant flags contradictoris. No s'utilitzen imports glob d'imatges
-editorials: poden emetre originals de variants excloses.
+`posts` disposa de llistats i detalls de notícies i blog, amb seleccions
+explícites per al build públic i el de preview. Els constructors oficials fixen
+`PUBLIC_PREVIEW=false` per a producció i `true` per a preview. Refusen valors
+contradictoris. No s'utilitzen imports glob d'imatges editorials: poden emetre
+originals de variants excloses.
 
 Les cobertes editorials seleccionades es transformen amb `sharp` durant el
 build, sense imports d'imatges a Vite. La ruta estàtica `editorial-images/`
@@ -50,19 +44,10 @@ pot descobrir directament; si navega per la interfície, ha d'obrir el
 desplegable per recuperar-se d'una ruta inexistent.
 
 La CI valida qualitat, E2E, commits, secrets, dependències i anàlisi estàtica.
-El workflow `Artifact` (T5.2/T5.4) construeix i verifica l'artefacte de
-producció a cada push a `main` i el job de desplegament, en el mateix run,
-transfereix aquest artefacte a l'entorn GitHub `production` (restringit a
-`main`, sense secrets al job de build). La T5.3 ha preparat la configuració i
-les eines del servidor — `tools/server/` — (Caddyfile, bootstrap, CLI de
-releases i gate SSH). L'analítica pública és Plausible CE autoallotjat a
-`analytics.rogerbg.cat` ([ADR 0007](decisions/0007-self-hosted-plausible-analytics.md)).
-El diagrama viu de la configuració del VPS és a
-[`docs/runbook.md`](runbook.md#arquitectura-del-servidor). Lighthouse continua
-sent una auditoria manual. L'apex ja serveix des del VPS (T5.5,
-[runbook](runbook.md#9-tall-dns-i-primera-activació-pública)); les previews de
-pull request ja són operatives mitjançant el workflow `Preview`, amb petició
-explícita `/preview` i publicador de confiança des de `main`.
+El [runbook de producció](operations/web-and-releases.md) descriu el
+desplegament des de `main`. El [runbook de previews](operations/previews.md#publicar-una-preview)
+descriu el flux autoritzat per l'etiqueta `preview`. El diagrama del VPS és a
+[`docs/operations/README.md`](operations/README.md#arquitectura-del-servidor).
 No existeix cap servei Hono.
 
 ## Direcció Acceptada
@@ -87,36 +72,20 @@ i no introdueix cap servei extern ni canvia Plausible.
 
 ## Límits De L'Arquitectura
 
-| Àrea                            | Responsabilitat                                               | Límit                                                                                                                                                                                                            |
-| ------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Web estàtica                    | Renderitzar contingut editorial publicat                      | El build d'Astro no conté secrets                                                                                                                                                                                |
-| Contingut                       | Pàgines estructurades i dades de l'associació                 | Versionat a Git i revisat per pull request                                                                                                                                                                       |
-| Xat públic                      | Respondre preguntes sobre contingut publicat                  | API Hono separada, de només lectura i sense accés editorial                                                                                                                                                      |
-| Assistent editorial             | Preparar canvis de contingut                                  | Flux privat de branca, validació i pull request                                                                                                                                                                  |
-| Agent privat de desenvolupament | Consultar i preparar canvis de codi o contingut fins a una PR | Component de confiança amb la credencial de GitHub; entorn aïllat sense xarxa ni credencials; sense desplegament, auto-merge ni push a `main` ([ADR 0013](decisions/0013-private-development-agent-boundary.md)) |
-| Allotjament                     | Servir la web estàtica i serveis aïllats                      | Caddy i releases (T5.3); desplegament continu des de `main` (T5.4); apex al VPS (T5.5); rollback a `production-rollback`; sense desplegament des d'una sessió local d'agent                                      |
-| Analítica                       | Mesurar visites agregades de la web pública                   | Plausible CE autoallotjat a `analytics.rogerbg.cat`; script asíncron; CSP sense comodins ni `unsafe-eval`; sense cookies ni tokens al build ([ADR 0007](decisions/0007-self-hosted-plausible-analytics.md))      |
+| Àrea                            | Responsabilitat                                 | Límit                                                                                                                                                                                                       |
+| ------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web estàtica                    | Renderitzar contingut editorial publicat        | El build d'Astro no conté secrets                                                                                                                                                                           |
+| Contingut                       | Pàgines estructurades i dades de l'associació   | Versionat a Git i revisat per pull request                                                                                                                                                                  |
+| Xat públic                      | Respondre preguntes sobre contingut publicat    | API Hono separada, de només lectura i sense accés editorial                                                                                                                                                 |
+| Agent privat de desenvolupament | Consultar i preparar canvis de codi o contingut | [Frontera i permisos vigents](decisions/0013-private-development-agent-boundary.md#decisió-vigent)                                                                                                          |
+| Allotjament                     | Servir la web estàtica i serveis aïllats        | [Arquitectura del servidor](operations/README.md#arquitectura-del-servidor)                                                                                                                                 |
+| Analítica                       | Mesurar visites agregades de la web pública     | Plausible CE autoallotjat a `analytics.rogerbg.cat`; script asíncron; CSP sense comodins ni `unsafe-eval`; sense cookies ni tokens al build ([ADR 0007](decisions/0007-self-hosted-plausible-analytics.md)) |
 
 ## Estructura De Pàgines I Presentació
 
-Les pàgines segueixen una separació de capes fixada a la T3.1 de la fase 3 i
-registrada a l'[ADR 0006](decisions/0006-presentation-layer-structure.md). El
-detall operatiu —tipus de components, guards, constants tipades i regles de
-decisió— viu a [`docs/code-conventions.md`](code-conventions.md):
-
-| Capa        | Ubicació                | Responsabilitat                                                                            |
-| ----------- | ----------------------- | ------------------------------------------------------------------------------------------ |
-| Pàgines     | `src/pages/`            | Primes: `getStaticPaths`, càrrega de dades, metadades i composició de components i layouts |
-| Domini      | `src/lib/content/`      | Selecció, ordenació, publicació i rutes del contingut editorial                            |
-| Presentació | `src/lib/presentation/` | Funcions pures per locale: format de dates, estat, URL i dades de vista                    |
-| Components  | `src/components/`       | Fragments de UI reutilitzables i plantilles de detall separades per tipus d'entrada        |
-
-`docs/code-conventions.md` és la font normativa del detall. Les desviacions que
-la fase 4 va registrar respecte de l'ADR 0006 van quedar corregides amb la PR
-#73: els components reben la selecció de domini resolta i el contracte del
-`locale` dels helpers es deriva de les estructures de dades (regla 3 esmenada
-de l'ADR 0006). Qualsevol desviació futura continua requerint una correcció
-separada o un ADR que substitueixi aquesta frontera.
+L'[ADR 0006](decisions/0006-presentation-layer-structure.md) fixa la separació
+de capes. Les [convencions de codi](code-conventions.md) indiquen on viu cada
+responsabilitat.
 
 ### Composició editorial
 
@@ -133,81 +102,18 @@ publicades; els components no consulten les col·leccions.
 
 ## Agent Privat De Desenvolupament
 
-La fase 8 prepara un servei privat al VPS, separat de producció, accessible des
-d'un grup de Telegram amb temes de fòrum
-([ADR 0013](decisions/0013-private-development-agent-boundary.md)). Cada tema és
-una sessió de conversa; el treball viu a Git, a les especificacions i als ADR,
-no en un gestor de tasques.
+L'agent de la fase 8 és un servei privat al VPS, separat de la web de producció
+i accessible des d'un grup privat de Telegram.
 
-La frontera separa un component de confiança, que gestiona Telegram, el model i
-les operacions de GitHub, de l'entorn aïllat que executa scripts, hooks,
-dependències i proves del repositori. Només el component de confiança rep la
-credencial de GitHub i només exposa la branca de treball, la PR i el merge
-demanat amb `/merge <PR>`. L'entorn aïllat no llegeix credencials ni sessions i
-no té xarxa per defecte.
-
-L'agent no desplega, no fa push a `main`, no activa auto-merge i no modifica
-proteccions. El merge continua sent una decisió humana: l'executa només amb la
-petició explícita d'un membre verificat, fixada al commit de l'últim informe del
-fil i amb les comprovacions obligatòries en verd. La petició de preview es
-delega de la mateixa manera segons
-l'[ADR 0009](decisions/0009-pr-previews-same-domain-and-own-branches.md).
-
-La T8.3 separa el nucli Telegram i Pi a
-[`packages/telegram-pi-bridge`](../packages/telegram-pi-bridge/README.md):
-transport, autorització, cua duradora, identitat per tema i protocol RPC. És un
-paquet ESM amb llicència MIT, API i proves propis, sense dependències npm ni
-coneixement de GitHub, Docker o les regles del projecte. Es pot provar i
-empaquetar fora d'aquest repositori; encara no està publicat a npm.
-Les entrades `/telegram`, `/sessions` i `/pi` es carreguen per separat. Importar
-només `/pi` no carrega Telegram ni SQLite.
-
-L'aplicació de `tools/server/agent/` consumeix el paquet i li proporciona
-`runInstruction`. `policy/development.mjs` conté les regles pures de prompts,
-classificació, comprovació i metadades públiques. `workflow/project-runner.mjs`
-les connecta amb les integracions. El coordinador `workflow/run-instruction.mjs`
-rep operacions i rutes, sense tokens ni clients de Docker o GitHub. El perfil
-de confiança, l'entorn aïllat i Git/GitHub continuen fora del paquet. El transport RPC no hereta l'entorn
-secret del servei ni activa eines per defecte; l'adaptador del projecte tria
-explícitament `sandbox_bash` i la neteja dels contenidors. Pi manté la credencial del proveïdor al host i no té
-la `bash` del host: l'execució passa per l'extensió `sandbox_bash` i pel mateix
-constructor d'arguments que el component de confiança. Tampoc exposa eines
-natives de fitxers del host ni carrega automàticament context o skills del
-repositori: el model els llegeix dins del contenidor. Les consultes usen un
-muntatge de només lectura i no publiquen feina pendent. Una feina nova
-preserva el worktree pendent anterior i comença des de `origin/main`; només
-una continuació explícita reutilitza la feina pendent actual. Els errors locals
-coneguts no bloquegen la cua; els resultats remots incerts i les aturades de
-contenidors no confirmades sí que la bloquegen. La sortida del sandbox i la
-del torn de Pi tenen cadascuna un límit conjunt d'1 MiB per stdout i stderr.
-
-El servei executa Podman local sense root, amb un espai d'usuari que conserva
-l'UID/GID del worktree. Ni el pont ni Pi pertanyen al grup Docker ni reben un
-socket de contenidors del host. La unitat delega el seu cgroup al runtime;
-les proves reals de Podman a Linux i dels límits al VPS continuen pendents.
-
-El component de Git selecciona explícitament metadades fora del muntatge,
-rebutja alteracions del fitxer indicador `.git` i executa les ordres amb hooks
-i fsmonitor desactivats i sense heretar els secrets del pont. Un worktree net
-només es reinicia quan no conté commits propis pendents de publicació
-confirmada. La comparació d'ascendència evita confondre un `main` antic amb
-feina pròpia no publicada. Sense un resum vàlid del model, els noms públics
-usen un text neutre i l'identificador de l'update, mai el text privat de Telegram.
-Abans del push s'inspeccionen els objectes nous de tot l'historial de
-`origin/main..HEAD`, incloses versions esborrades i missatges de commit. Un
-objecte il·legible o que supera el pressupost refusa la publicació. Els canvis
-a `.github/**` i `CODEOWNERS` es rebutgen en qualsevol commit del rang. La
-credencial prevista no té el permís `Workflows: write`. El push publica
-exactament el SHA inspeccionat, sense forçar-lo. El
-[mapa de mòduls](../tools/server/agent/README.md) diferencia el nucli
-reutilitzable de l'aplicació i les seves fronteres. El merge demanat i la petició
-delegada de preview continuen fora d'aquesta base (T8.4).
-
-La base no s'ha desplegat ni activat: no existeix cap servei, bot, grup ni
-credencial de la fase 8. L'aprovació de la frontera no activa permisos; els
-controls essencials s'han de verificar abans del pilot i la resta de casos, a les
-entregues posteriors. La instal·lació, la configuració, els límits pendents i
-les comprovacions són a [`docs/deployment.md`](deployment.md#agent-privat-de-desenvolupament-t83).
+- [Mapa de l'agent privat](phase-8-system-map.html): components i connexions.
+- [README de l'agent](../tools/server/agent/README.md): comportament implementat,
+  recorregut d'una petició i estat de l'aplicació.
+- [ADR 0013](decisions/0013-private-development-agent-boundary.md#decisió-vigent):
+  frontera de confiança, permisos i controls del merge.
+- [Confirmació amb botons](specs/preview-merge-confirmation.md#confirmació-amb-botons-t3):
+  especificació del flux de Telegram.
+- [Operació de l'agent](operations/agent.md): instal·lació, actualització,
+  verificació i recuperació.
 
 ## Xat Públic, Més Endavant
 
@@ -219,9 +125,6 @@ formen part del disseny inicial.
 ## Fora D'Abast Ara
 
 - Servei de xat Hono i generador d'índex.
-- El servei operatiu de Telegram de la fase 8: l'ADR 0013 n'accepta la frontera i
-  la base T8.3 existeix al repositori, però no s'ha desplegat ni activat cap
-  servei, compte ni credencial.
 - Noves integracions DNS/edge o proveïdors per a previews fora de la decisió
   acceptada de la fase 6.
 

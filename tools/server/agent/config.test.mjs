@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defaultLimits, readAgentConfig } from "./config.mjs";
+import {
+  agentSecrets,
+  defaultLimits,
+  readAgentConfig,
+  removeAgentCredentials,
+} from "./config.mjs";
 
 function validEnvironment(overrides = {}) {
   return {
@@ -25,9 +30,9 @@ test("reads a complete configuration with the provisional limits", () => {
   assert.equal(config.telegram.groupIdentifier, "-1001234567890");
   assert.equal(config.telegram.botUsername, "mountain_agent_bot");
   assert.equal(config.github.repository, "rboixaderg/mountain-runners");
-  assert.equal(config.github.baseBranch, "main");
   assert.deepEqual(config.github.requiredChecks, ["Validate", "Gitleaks"]);
   assert.equal(config.model.identifier, "opencode-go/glm-5.3-flash");
+  assert.equal(config.webResearch, null);
   assert.equal(
     config.limits.maxPendingInstructions,
     defaultLimits.maxPendingInstructions,
@@ -38,6 +43,64 @@ test("reads a complete configuration with the provisional limits", () => {
   );
   assert.equal(config.limits.ciPollIntervalMs, defaultLimits.ciPollIntervalMs);
   assert.equal(config.limits.ciWatchTimeoutMs, defaultLimits.ciWatchTimeoutMs);
+});
+
+const webEnvironment = {
+  MOUNTAIN_AGENT_BRAVE_SEARCH_TOKEN: "synthetic-brave-token",
+  MOUNTAIN_AGENT_WEB_EXCLUDED_HOSTNAMES: "production.example",
+  MOUNTAIN_AGENT_WEB_EXCLUDED_NETWORKS: "203.0.113.1, 2001:db8::/32",
+  MOUNTAIN_AGENT_WEB_DNS_RECIPIENT: "Configured resolver",
+  MOUNTAIN_AGENT_WEB_PUBLIC_QUERIES: '["Calendari, Berguedà"]',
+  MOUNTAIN_AGENT_WEB_PUBLIC_URLS: '["https://club.example/calendar"]',
+};
+
+test("enables web research only with a credential, verified inventory settings and DNS disclosure label", () => {
+  const environment = validEnvironment(webEnvironment);
+  const config = readAgentConfig(environment);
+  assert.deepEqual(config.webResearch.publicQueries, ["Calendari, Berguedà"]);
+  assert.deepEqual(config.webResearch.exclusions.networks, [
+    "203.0.113.1",
+    "2001:db8::/32",
+  ]);
+  assert.ok(
+    agentSecrets(config).includes(
+      webEnvironment.MOUNTAIN_AGENT_BRAVE_SEARCH_TOKEN,
+    ),
+  );
+  assert.throws(
+    () =>
+      readAgentConfig(
+        validEnvironment({
+          ...webEnvironment,
+          MOUNTAIN_AGENT_WEB_DNS_RECIPIENT: "",
+        }),
+      ),
+    /MOUNTAIN_AGENT_WEB_DNS_RECIPIENT/u,
+  );
+  assert.throws(
+    () =>
+      readAgentConfig(
+        validEnvironment({
+          ...webEnvironment,
+          MOUNTAIN_AGENT_WEB_PUBLIC_URLS: '["https://production.example/"]',
+        }),
+      ),
+    /exclusions or public URLs/u,
+  );
+});
+
+test("refuses to pass the Brave credential to Pi by alias", () => {
+  assert.throws(
+    () =>
+      readAgentConfig(
+        validEnvironment({
+          ...webEnvironment,
+          MODEL_TOKEN: webEnvironment.MOUNTAIN_AGENT_BRAVE_SEARCH_TOKEN,
+          MOUNTAIN_AGENT_PROVIDER_ENVIRONMENT_VARIABLES: "MODEL_TOKEN",
+        }),
+      ),
+    /cannot be passed to Pi/u,
+  );
 });
 
 test("rejects a configuration without the GitHub credential", () => {
@@ -123,4 +186,56 @@ test("trims the surrounding whitespace of a resource limit", () => {
   );
 
   assert.equal(config.limits.maxPendingInstructions, 12);
+});
+
+test("refuses provider variable names that belong to the service", () => {
+  for (const name of [
+    "MOUNTAIN_AGENT_GITHUB_TOKEN",
+    "MOUNTAIN_AGENT_REPOSITORY",
+    "MR_AGENT_SANDBOX_IMAGE",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+  ]) {
+    assert.throws(
+      () =>
+        readAgentConfig(
+          validEnvironment({
+            MOUNTAIN_AGENT_PROVIDER_ENVIRONMENT_VARIABLES: `PROVIDER_KEY,${name}`,
+          }),
+        ),
+      /cannot name service variables/u,
+    );
+  }
+});
+
+test("keeps the credentials in the config and removes them from the environment", () => {
+  const environment = validEnvironment({
+    ...webEnvironment,
+    MOUNTAIN_AGENT_PROVIDER_ENVIRONMENT_VARIABLES: "PROVIDER_KEY",
+    PROVIDER_KEY: "synthetic-provider",
+    PATH: "/usr/bin",
+  });
+  const config = readAgentConfig(environment);
+  removeAgentCredentials(config, environment);
+
+  assert.deepEqual(config.model.providerEnvironment, {
+    PROVIDER_KEY: "synthetic-provider",
+  });
+  assert.deepEqual(agentSecrets(config), [
+    "telegram-token",
+    "github-token",
+    "synthetic-brave-token",
+    "synthetic-provider",
+  ]);
+  for (const name of [
+    "MOUNTAIN_AGENT_GITHUB_TOKEN",
+    "MOUNTAIN_AGENT_TELEGRAM_BOT_TOKEN",
+    "MOUNTAIN_AGENT_BRAVE_SEARCH_TOKEN",
+    "PROVIDER_KEY",
+  ]) {
+    assert.equal(environment[name], undefined, name);
+  }
+  assert.equal(environment.PATH, "/usr/bin");
 });

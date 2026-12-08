@@ -18,37 +18,46 @@ import {
 } from "telegram-pi-bridge/telegram";
 import {
   bridgeMessages,
-  maximumAutomaticRepairs,
   previewConfirmationTimeoutMilliseconds,
 } from "../../policy/development.mjs";
-import { agentSecrets, readAgentConfig } from "../../config.mjs";
+import {
+  agentSecrets,
+  readAgentConfig,
+  removeAgentCredentials,
+} from "../../config.mjs";
 import { createAttachmentPreparation } from "../../attachments/prepare.mjs";
 import { GitHubTrust } from "../../repository/github.mjs";
-import { CiWatchStore } from "../../repository/ci-watch-store.mjs";
+import { migrateLegacyState } from "../../repository/legacy-state.mjs";
 import { MergeRequestStore } from "../../repository/merge-request-store.mjs";
-import { PreviewRequestStore } from "../../repository/preview-request-store.mjs";
+import { PublicationStore } from "../../repository/publication-store.mjs";
 import { SessionNoteStore } from "../../repository/session-note-store.mjs";
+import { createResearchReview } from "../../repository/research-review.mjs";
+import { stateDatabasePath } from "../../repository/state-database.mjs";
 import { TopicJobStore } from "../../repository/topic-job-store.mjs";
 import {
   defaultRequestTimeoutMilliseconds,
   requestSignal,
 } from "../../repository/request-signal.mjs";
 import {
-  pruneArchivedWorktrees,
+  pruneFinishedTopicWorktrees,
   pruneStoredAttachments,
 } from "../../repository/retention.mjs";
 import { openIdentifierNames } from "../../repository/identifiers.mjs";
-import { renameLegacyWorktrees } from "../../repository/worktrees.mjs";
-import { createCiRepairExecutor } from "../../workflow/ci-repair.mjs";
+import { createCiWatchWorker } from "../../workflow/ci-watch.mjs";
 import {
-  createCiWatchWorker,
-  readCiState as readCiCheckState,
-} from "../../workflow/ci-watch.mjs";
-import { createMergeRequests } from "../../workflow/merge-request.mjs";
+  createMergeRequests,
+  mergeCallbackOutcome,
+} from "../../workflow/merge-request.mjs";
 import { createPreviewRequests } from "../../workflow/preview-request.mjs";
 import { createProjectRunner } from "../../workflow/project-runner.mjs";
-import { createTopicPullRequestFinder } from "../../workflow/topic-state.mjs";
 import { stopAllSandboxedCommands } from "../../sandbox/commands.mjs";
+import { readPiVersion } from "../../runtime/pi-adapter.mjs";
+import { createWebResearch } from "../../web-research/broker.mjs";
+import { createTopicResearch } from "../../web-research/topic-research.mjs";
+import {
+  disclosureApprovalReply,
+  disclosureCancellationReply,
+} from "../../web-research/disclosure-approvals.mjs";
 
 function defaultLogger(event, detail) {
   process.stderr.write(
@@ -100,6 +109,7 @@ export async function startService({
   runner: runnerOverride,
 }) {
   const config = readAgentConfig(environment);
+  removeAgentCredentials(config, environment);
   for (const directory of [
     config.paths.state,
     config.paths.sessions,
@@ -112,59 +122,32 @@ export async function startService({
   // It is created once in the private state directory and never leaves it.
   const identifiers = openIdentifierNames(config.paths.state);
 
-  // A worktree or an archive named after a Telegram chat and topic is renamed
-  // before anything uses it. A failure refuses the start: renaming nothing is
-  // better than half of the volume keeping a private name.
-  try {
-    await renameLegacyWorktrees({
-      repositoryPath: config.paths.repository,
-      worktreeRoot: config.paths.worktrees,
-      identifiers,
-      signal,
-      logger,
-    });
-  } catch (error) {
-    logger(
-      "worktree_migration_failed",
-      error instanceof Error ? error.message : "unknown",
-    );
-    throw new Error(
-      "Refusing to start: the worktrees of the previous naming scheme could not be renamed.",
-      { cause: error },
-    );
+  // The separate databases of an earlier version are imported once. A failed
+  // import refuses the start and changes nothing.
+  const migrated = migrateLegacyState(config.paths.state, { logger });
+  if (migrated.length > 0) {
+    logger("state_migrated", migrated.join(","));
   }
 
-  const queue = new AdmissionQueue(
-    join(config.paths.state, "admission.sqlite"),
-    { maxPending: config.limits.maxPendingInstructions },
-  );
-  const ciWatches = new CiWatchStore(
-    join(config.paths.state, "ci-watch.sqlite"),
-  );
-  const previewRequests = new PreviewRequestStore(
-    join(config.paths.state, "preview-request.sqlite"),
-  );
-  const topicJobs = new TopicJobStore(
-    join(config.paths.state, "topic-jobs.sqlite"),
-  );
-  const mergeRequests = new MergeRequestStore(
-    join(config.paths.state, "merge-request.sqlite"),
-  );
+  const statePath = stateDatabasePath(config.paths.state);
+  const queue = new AdmissionQueue(statePath, {
+    maxPending: config.limits.maxPendingInstructions,
+  });
+  const publications = new PublicationStore(statePath);
+  const topicJobs = new TopicJobStore(statePath);
+  const mergeRequests = new MergeRequestStore(statePath);
   // The conversation state of every topic: the service effects the next Pi turn
-  // must receive and the last text the topic received.
-  const sessionNotes = new SessionNoteStore(
-    join(config.paths.state, "session-notes.sqlite"),
-  );
+  // must receive.
+  const sessionNotes = new SessionNoteStore(statePath);
 
   // A text the service decides for a topic is kept before it is sent, so the
   // next turn of its session knows the effect even when the send fails. The
   // notes are bookkeeping: a store failure is logged and never stops a report.
   // `effectKey` makes a repeated notice idempotent; `text` is the service-written
-  // part (the model's own words are never a note) and `receivedText` the full
-  // text the topic received when the two differ.
-  function recordServiceNote({ sessionKey, text, effectKey, receivedText }) {
+  // part (the model's own words are never a note).
+  function recordServiceNote({ sessionKey, text, effectKey }) {
     try {
-      sessionNotes.addNote({ sessionKey, text, effectKey, receivedText });
+      sessionNotes.addNote({ sessionKey, text, effectKey });
     } catch (error) {
       logger(
         "session_note_failed",
@@ -173,12 +156,29 @@ export async function startService({
     }
   }
 
+  // The service runs whatever Pi release is installed. A new one can change its
+  // behaviour, so every start records which one it is. A runner override
+  // replaces Pi.
+  if (!runnerOverride) {
+    try {
+      const version = await readPiVersion(config.model.piCommand, {
+        environment,
+      });
+      logger("pi_version", version);
+      queue.recordTrace({ action: "pi_version", detail: version });
+    } catch (error) {
+      logger(
+        "pi_version_unreadable",
+        error instanceof Error ? error.message : "unknown",
+      );
+    }
+  }
+
   function closeStateStores() {
     topicJobs.close();
     sessionNotes.close();
     mergeRequests.close();
-    previewRequests.close();
-    ciWatches.close();
+    publications.close();
     queue.close();
   }
 
@@ -190,62 +190,6 @@ export async function startService({
     queue.recordTrace({
       action: "startup_refused_uncertain",
       detail: String(recovered),
-    });
-  }
-
-  // Interrupted deliveries are unknown, not retried: each one stays attributed
-  // in the private trace so an operator can reconcile it with GitHub.
-  const interruptedNotifications = ciWatches.recoverSending();
-  for (const watch of interruptedNotifications) {
-    queue.recordTrace({
-      updateIdentifier: watch.update_identifier,
-      sessionKey: watch.session_key,
-      action: "ci_notification_uncertain",
-      detail: `#${watch.pull_request_number} ${watch.commit_sha.slice(0, 7)}`,
-    });
-  }
-  if (interruptedNotifications.length > 0) {
-    logger(
-      "ci_notification_uncertain",
-      String(interruptedNotifications.length),
-    );
-  }
-
-  // An interrupted repair may have pushed a commit. Like an interrupted
-  // instruction, it is never replayed automatically: the service refuses to
-  // start until a person reconciles the real state.
-  for (const repair of ciWatches.interruptRepairs()) {
-    queue.recordTrace({
-      updateIdentifier: repair.update_identifier,
-      sessionKey: repair.session_key,
-      action: "ci_repair_uncertain",
-      detail: `#${repair.pull_request_number} ${repair.commit_sha.slice(0, 7)}`,
-    });
-  }
-
-  // A reservation that a restart found unannounced never reached the queue. It
-  // is closed instead of blocking the topic with a result that will not come.
-  for (const repair of ciWatches.abortInterruptedReservations(
-    "interrupted_before_queue",
-  )) {
-    queue.recordTrace({
-      updateIdentifier: repair.update_identifier,
-      sessionKey: repair.session_key,
-      action: "ci_repair_not_queued",
-      detail: `#${repair.pull_request_number} ${repair.commit_sha.slice(0, 7)}`,
-    });
-  }
-
-  // An interrupted preview comment may or may not exist. Like an interrupted
-  // repair, it is never posted again automatically: the service refuses to
-  // start until a person reconciles the real state.
-  for (const request of previewRequests.recoverCommenting()) {
-    queue.recordTrace({
-      updateIdentifier: request.update_identifier,
-      authorIdentifier: request.author_identifier,
-      sessionKey: request.session_key,
-      action: "preview_uncertain",
-      detail: `#${request.pull_request_number} ${request.commit_sha.slice(0, 7)}`,
     });
   }
 
@@ -270,63 +214,6 @@ export async function startService({
       `Refusing to start: ${recovered} interrupted instruction(s) have an unknown external result.`,
     );
   }
-
-  const uncertainRepairs = ciWatches.uncertainRepairCount();
-  if (uncertainRepairs > 0) {
-    logger("ci_repair_uncertain", String(uncertainRepairs));
-    closeStateStores();
-    throw new Error(
-      `Refusing to start: ${uncertainRepairs} CI repair(s) have an unknown external result.`,
-    );
-  }
-
-  const uncertainPreviews = previewRequests.uncertainCount();
-  if (uncertainPreviews > 0) {
-    logger("preview_uncertain", String(uncertainPreviews));
-    closeStateStores();
-    throw new Error(
-      `Refusing to start: ${uncertainPreviews} preview request(s) have an unknown external result.`,
-    );
-  }
-
-  // Archived worktrees keep a dependency tree each; remove only the ones that
-  // have nothing left to lose. Attachments stay available to their topic until
-  // they are published or for seven days. Both run at startup and periodically
-  // while the service is up, and a failure only logs: retention never blocks
-  // the service.
-  async function applyRetention() {
-    try {
-      const worktrees = await pruneArchivedWorktrees({
-        repositoryPath: config.paths.repository,
-        worktreeRoot: config.paths.worktrees,
-        logger,
-      });
-      if (worktrees.removed.length > 0) {
-        logger("worktree_retention_applied", String(worktrees.removed.length));
-      }
-    } catch (error) {
-      logger(
-        "worktree_retention_failed",
-        error instanceof Error ? error.message : "unknown",
-      );
-    }
-    try {
-      const attachments = pruneStoredAttachments({
-        statePath: config.paths.state,
-        logger,
-      });
-      if (attachments.length > 0) {
-        logger("attachment_retention_applied", String(attachments.length));
-      }
-    } catch (error) {
-      logger(
-        "attachment_retention_failed",
-        error instanceof Error ? error.message : "unknown",
-      );
-    }
-  }
-
-  await applyRetention();
 
   const telegram =
     telegramOverride ?? new TelegramApi({ botToken: config.telegram.botToken });
@@ -354,7 +241,94 @@ export async function startService({
       token: config.github.token,
       repository: config.github.repository,
     });
-  // Both the preview and the merge re-check the author's membership when the
+
+  // Worktrees keep an offline copy of `node_modules` each; when idle, remove
+  // clean published worktrees of merged pull requests and strip generated
+  // dependencies from other closed topics. Attachments stay available until
+  // published or for seven days. Attachment retention runs at startup; the
+  // checks of finished topics on GitHub run exclusively inside
+  // `AgentBridge.runWhenIdle` so they can never overlap with a sandboxed turn or
+  // shutdown.
+  // Reception continues during a turn, so an instruction can wait in the queue
+  // when the idle hook runs: retention must not touch its worktree first.
+  const isServiceIdle = () =>
+    !queue.isBlocked() && !queue.hasPendingInstructions();
+
+  let retentionDue = true;
+  function requestRetention() {
+    retentionDue = true;
+  }
+
+  async function applyRetention({
+    signal: retentionSignal = signal,
+    includeFinishedTopics = true,
+  } = {}) {
+    if (!isServiceIdle()) {
+      return;
+    }
+    if (includeFinishedTopics) {
+      try {
+        const finished = await pruneFinishedTopicWorktrees({
+          repositoryPath: config.paths.repository,
+          worktreeRoot: config.paths.worktrees,
+          bindings: topicJobs.list(),
+          worktreeNameForSession: (sessionKey) =>
+            identifiers.worktreeName(sessionKey),
+          readPullRequest: (number, { signal: readSignal } = {}) =>
+            github.getPullRequest({
+              number,
+              signal: requestSignal(
+                readSignal ?? retentionSignal,
+                defaultRequestTimeoutMilliseconds,
+              ),
+            }),
+          isServiceIdle,
+          signal: retentionSignal,
+          logger,
+        });
+        if (finished.removed.length > 0) {
+          logger(
+            "finished_worktree_retention_applied",
+            String(finished.removed.length),
+          );
+        }
+        if (finished.cleaned.length > 0) {
+          logger(
+            "finished_worktree_dependencies_cleaned",
+            String(finished.cleaned.length),
+          );
+        }
+      } catch (error) {
+        if (retentionSignal?.aborted) {
+          return;
+        }
+        logger(
+          "finished_worktree_retention_failed",
+          error instanceof Error ? error.message : "unknown",
+        );
+      }
+    }
+    if (!isServiceIdle()) {
+      return;
+    }
+    try {
+      const attachments = pruneStoredAttachments({
+        statePath: config.paths.state,
+        logger,
+      });
+      if (attachments.length > 0) {
+        logger("attachment_retention_applied", String(attachments.length));
+      }
+    } catch (error) {
+      logger(
+        "attachment_retention_failed",
+        error instanceof Error ? error.message : "unknown",
+      );
+    }
+  }
+
+  await applyRetention({ includeFinishedTopics: false });
+  // The merge and the web research re-check the author's membership when the
   // request runs: neither is ordinary queued work. The read is bounded by the
   // request deadline, so a Telegram that never answers cannot stall them.
   const verifyAuthorMembership = (authorIdentifier, signal) =>
@@ -364,10 +338,10 @@ export async function startService({
       authorIdentifier,
       signal: requestSignal(signal, defaultRequestTimeoutMilliseconds),
     });
+  const hasWorkInProgress = ({ sessionKey, updateIdentifier }) =>
+    queue.hasUnsettledInstructions(sessionKey, updateIdentifier);
   const previewWorker = createPreviewRequests({
-    store: previewRequests,
-    findTopicPullRequest: createTopicPullRequestFinder(ciWatches),
-    verifyMembership: verifyAuthorMembership,
+    store: publications,
     github,
     repository: config.github.repository,
     telegram,
@@ -375,15 +349,30 @@ export async function startService({
     confirmationTimeoutMilliseconds: previewConfirmationTimeoutMilliseconds,
     recordTrace: (entry) => queue.recordTrace(entry),
     recordServiceNote,
+    hasWorkInProgress,
     logger,
   });
+  let runner;
   const mergeWorker = createMergeRequests({
     store: mergeRequests,
-    reportedCommits: ciWatches,
+    findDeliveredPreview: (sessionKey) =>
+      publications.deliveredPreview(sessionKey),
+    // A button click is decided by the service, never published work. It never
+    // counts as newer work of the topic, so a repeated or concurrent click
+    // cannot block the authorization it belongs to.
     hasNewerWork: ({ sessionKey, updateIdentifier }) =>
-      queue.hasOtherInstructions(sessionKey, updateIdentifier) ||
-      ciWatches.hasUnreportedWork(sessionKey),
+      queue.hasOtherInstructions(sessionKey, updateIdentifier, {
+        ignoringCallbacks: true,
+      }) || publications.hasUnreportedWork(sessionKey),
+    hasInterveningInstructions: (range) =>
+      queue.hasInterveningInstructions({
+        ...range,
+        excludingOutcome: mergeCallbackOutcome,
+        ignoringRejectedCallbacks: true,
+      }),
     verifyMembership: verifyAuthorMembership,
+    synchronizeBehind: (request, target, options) =>
+      runner.synchronizeForMerge(request, target, options),
     github,
     repository: config.github.repository,
     requiredChecks: config.github.requiredChecks,
@@ -398,17 +387,28 @@ export async function startService({
     closeStateStores();
     throw error;
   }
-  // One read of the required checks of an exact commit for the automatic repair.
-  const readCiState = ({ commit, signal, requireRepairEvidence }) =>
-    readCiCheckState({
-      github,
-      requiredChecks: config.github.requiredChecks,
-      commit,
-      signal,
-      requireRepairEvidence,
-    });
-  let runner;
   try {
+    const researchReview = createResearchReview({
+      directory: join(config.paths.state, "research-review"),
+    });
+    const research = config.webResearch
+      ? createTopicResearch({
+          broker: createWebResearch({
+            ...config.webResearch,
+            neverSend: agentSecrets(config).filter(Boolean),
+          }),
+          telegram,
+          attribution: { groupIdentifier: config.telegram.groupIdentifier },
+          checkMembership: verifyAuthorMembership,
+          worktreeForSession: identifiers.worktreeName,
+          hasInterveningInstructions: (range) =>
+            queue.hasInterveningInstructions(range),
+          markResearch(jobId) {
+            researchReview.ensure(jobId);
+            researchReview.markResearch(jobId);
+          },
+        })
+      : undefined;
     runner =
       runnerOverride ??
       createProjectRunner({
@@ -416,12 +416,13 @@ export async function startService({
         github,
         environment,
         logger,
-        ciWatches,
+        publications,
         mergeRequests,
         topicJobs,
-        requestPreview: previewWorker.handle,
-        followPreview: previewWorker.followPublication,
         requestMerge: mergeWorker.handle,
+        requestMergeConfirmation: mergeWorker,
+        research,
+        researchReview,
         // The raw download only touches the service temporary directory, so the
         // downloaded image is cleaned before it reaches a worktree.
         prepareAttachment: createAttachmentPreparation({ telegram, logger }),
@@ -433,18 +434,6 @@ export async function startService({
     throw error;
   }
 
-  const ciRepairExecutor = createCiRepairExecutor({
-    repairs: ciWatches,
-    runInstruction: runner,
-    readPullRequest: ({ pullRequestNumber, signal }) =>
-      github.getPullRequest({ number: pullRequestNumber, signal }),
-    readCiState,
-    telegram,
-    recordTrace: (entry) => queue.recordTrace(entry),
-    recordServiceNote,
-    logger,
-  });
-
   const bridge = new AgentBridge({
     groupIdentifier: config.telegram.groupIdentifier,
     botUsername: config.telegram.botUsername,
@@ -452,30 +441,45 @@ export async function startService({
     telegram,
     queue,
     runInstruction: runner,
+    // A click never waits for a turn or reaches the model. The filter runs before
+    // admission so an unusable button, another member or a question that already
+    // ended is answered privately and consumes nothing.
+    callbackRefusal: (callback) => mergeWorker.callbackRefusal(callback),
+    shouldAcknowledge: (classification) =>
+      !config.webResearch ||
+      ![disclosureApprovalReply, disclosureCancellationReply].includes(
+        classification.text,
+      ),
     botIdentifier: identity.id,
+    disableLinkPreview: config.webResearch !== null,
     onServiceReport: recordServiceNote,
     logger,
-    // A repair continues a published change. It runs only when no admitted
-    // instruction is executing, and never while the queue is blocked by an
-    // unknown external result.
-    runWhenIdle: ({ signal }) =>
-      queue.isBlocked() || ciWatches.uncertainRepairCount() > 0
-        ? false
-        : ciRepairExecutor.runNext({ signal }),
+    // Periodic retention runs strictly inside this single-execution idle hook,
+    // never concurrently with an instruction, a sandbox container or shutdown,
+    // and never while an unknown external result is unresolved.
+    runWhenIdle: async ({ signal: idleSignal }) => {
+      if (!isServiceIdle()) {
+        return false;
+      }
+      if (!retentionDue) {
+        return false;
+      }
+      retentionDue = false;
+      await applyRetention({ signal: idleSignal });
+      return false;
+    },
   });
 
   const ciWorker = createCiWatchWorker({
-    store: ciWatches,
-    repairs: ciWatches,
+    store: publications,
     github,
     telegram,
     requiredChecks: config.github.requiredChecks,
     pollIntervalMilliseconds: config.limits.ciPollIntervalMs,
     watchTimeoutMilliseconds: config.limits.ciWatchTimeoutMs,
-    maximumAutomaticRepairs,
-    secrets: agentSecrets(config, environment),
     recordTrace: (entry) => queue.recordTrace(entry),
     recordServiceNote,
+    hasWorkInProgress,
     logger,
   });
 
@@ -485,15 +489,14 @@ export async function startService({
     bridge,
     telegram,
     github,
-    ciWatches,
+    publications,
     ciWorker,
-    previewRequests,
     previewWorker,
     mergeRequests,
     mergeWorker,
-    ciRepairExecutor,
     sessionNotes,
     applyRetention,
+    requestRetention,
     closeStateStores,
     logger,
   };
@@ -517,10 +520,10 @@ export async function runBridgeWithCiWatcher({
       logger(failureEvent, error instanceof Error ? error.message : "unknown");
     });
   }
-  const workers = [supervise("ci_watch_worker_failed", ciWorker)];
-  if (previewWorker) {
-    workers.push(supervise("preview_worker_failed", previewWorker));
-  }
+  const workers = [
+    supervise("ci_watch_worker_failed", ciWorker),
+    supervise("preview_worker_failed", previewWorker),
+  ];
 
   try {
     await bridge.run({ signal });
@@ -558,7 +561,7 @@ export async function main({ environment = process.env } = {}) {
     bridge,
     ciWorker,
     previewWorker,
-    applyRetention,
+    requestRetention,
     closeStateStores,
     logger,
   } = await startService({
@@ -567,7 +570,9 @@ export async function main({ environment = process.env } = {}) {
   });
 
   const stopRetention = scheduleRetention({
-    runRetention: applyRetention,
+    runRetention: async () => {
+      requestRetention();
+    },
     signal: controller.signal,
     logger,
   });

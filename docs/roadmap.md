@@ -33,14 +33,13 @@ verificat.
 - Git és la font de veritat del contingut: fusionar a la branca principal
   protegida fa una variant editorialment publicable i la incorpora al build. La
   publicació efectiva a producció dependrà del flux de desplegament de la fase 5.
-- El worktree principal es manté a `main` per planificar i seguir les fases;
-  cada tasca d'implementació es desenvolupa en un worktree i una branca propis.
+- El worktree principal es manté net a `main` com a còpia de referència;
+  qualsevol canvi versionat es desenvolupa en un worktree i una branca propis
+  ([flux de treball](../CONTRIBUTING.md#flux-de-treball)).
 - El disseny segueix `DESIGN.md`; la navegació inicial és plana: Qui som, Socis,
   Escoles i Esdeveniments.
-- El xat públic és de només lectura. L'agent privat de desenvolupament i
-  consulta proposat a la fase 8 només pot fusionar una PR amb la petició
-  explícita d'un membre verificat i el commit validat, i no desplega mai;
-  l'ampliació respecte del perfil editorial vigent necessita un ADR previ.
+- Els [límits dels assistents](ai-assistant.md) distingeixen el futur xat públic,
+  l'agent privat i les sessions locals.
 - Cap fase pot introduir secrets al repositori ni evitar la revisió, la CI o les
   restriccions de desplegament definides a `AGENTS.md` i `SECURITY.md`.
 
@@ -63,7 +62,7 @@ constructor genèric de pàgines sense una necessitat editorial concreta.
 | 5. Publicació a producció i operació         | Completada  | Desplegament continu segur sobre Hetzner                  |
 | 6. Previews de PR i estratègia DNS/edge      | Completada  | Previews aïllades i decisió informada sobre Cloudflare    |
 | 7. Xat públic                                | Planificada | Consultes de només lectura sobre contingut publicat       |
-| 8. Agent de desenvolupament i consulta       | Planificada | Sessions privades compartides, codi i contingut fins a PR |
+| 8. Agent de desenvolupament i consulta       | En curs     | Sessions privades compartides, canvis de codi i contingut |
 
 Ordre d'execució: la fase 8 s'avança a la fase 7, que no n'és dependència
 tècnica ([ADR 0002](decisions/0002-public-chat-and-private-editor.md)).
@@ -84,7 +83,7 @@ tècnica ([ADR 0002](decisions/0002-public-chat-and-private-editor.md)).
 validacions automàtiques actives des del primer canvi de codi i preparada per
 publicar contingut real en català i traduir-lo en el futur.
 
-**Especificació:** [`docs/specs/phase-1-foundation.md`](specs/phase-1-foundation.md).
+**Especificació:** [`docs/specs/phase-1/phase-1-foundation.md`](specs/phase-1/phase-1-foundation.md).
 
 **Abast:**
 
@@ -133,7 +132,7 @@ publicar contingut real en català i traduir-lo en el futur.
 amb el recorregut més representatiu de la web.
 
 **Especificació:**
-[`docs/specs/phase-2-public-vertical-slice.md`](specs/phase-2-public-vertical-slice.md).
+[`docs/specs/phase-2/phase-2-public-vertical-slice.md`](specs/phase-2/phase-2-public-vertical-slice.md).
 
 **Abast:**
 
@@ -177,7 +176,7 @@ traslladar les dades institucionals al prepeu compartit; l'especificació de fas
 i contingut editable.
 
 **Especificació:**
-[`docs/specs/phase-3-content-coverage.md`](specs/phase-3-content-coverage.md).
+[`docs/specs/phase-3/phase-3-content-coverage.md`](specs/phase-3/phase-3-content-coverage.md).
 
 **Abast:**
 
@@ -204,9 +203,9 @@ i contingut editable.
 **Estat:** Completada el 16 d'agost de 2026. La implementació visual i les
 variants `ca`, `es` i `en` es van fusionar amb la PR #49 i les entregues de
 tancament posteriors (#50, #58, #60, #61, #62, #63, #70 i #73) van resoldre
-els punts de la [`revisió de fase 4`](validation/phase-4-design-review.md): la
+els punts de la [`revisió de fase 4`](specs/phase-4/phase-4-design-review.md): la
 matriu exhaustiva viu a
-[`validation/phase-4-route-matrix.md`](validation/phase-4-route-matrix.md), la
+[`docs/specs/phase-4/phase-4-route-matrix.md`](specs/phase-4/phase-4-route-matrix.md), la
 revisió semàntica de les traduccions va quedar confirmada, el pressupost de
 Lighthouse es va tancar amb la sèrie final (mediana d'LCP de portada de
 2,330 s) i les desviacions dels ADR es van corregir.
@@ -217,7 +216,7 @@ estructura coherent i accessible, i publiquen el text, les dades i els recursos
 visuals aprovats que els corresponen.
 
 **Especificació:**
-[`docs/specs/phase-4-design-content-validation.md`](specs/phase-4-design-content-validation.md).
+[`docs/specs/phase-4/phase-4-design-content-validation.md`](specs/phase-4/phase-4-design-content-validation.md).
 
 **Abast:**
 
@@ -251,10 +250,10 @@ visuals aprovats que els corresponen.
 serveix des del VPS des del 19 d'agost de 2026 (T5.5). El gate de llançament,
 l'HSTS, l'entorn `production-rollback`, la reversió provada, el període
 d'observació i la retirada del gate de `production` estan tancats i registrats
-a la [checklist de la T5.5](validation/phase-5-t55-launch-gate.md).
+a la [checklist de la T5.5](specs/phase-5/phase-5-t55-launch-gate.md).
 
 **Especificació:**
-[`docs/specs/phase-5-publication-operation.md`](specs/phase-5-publication-operation.md).
+[`docs/specs/phase-5/phase-5-publication-operation.md`](specs/phase-5/phase-5-publication-operation.md).
 
 **Objectiu:** portar una aplicació ja validada a producció mitjançant un flux
 segur, reproduïble i reversible que, després del primer tall supervisat, desplega
@@ -290,13 +289,13 @@ automàticament els commits fusionats a `main`.
 **Estat:** Completada el 18 d'octubre de 2026. T6.1 a T6.7 estan fusionades a
 `main` (#113, #117, #121, #130, #134, #135, #136 i #142) i el sistema de
 previews està activat i validat al VPS sota `*.preview.mountainrunners.cat`
-(T6.5). L'operació és a la
-[secció 13 del runbook](runbook.md#13-previews-de-pull-request-t63) i la
+(T6.5). L'operació és a
+[previews de pull request](operations/previews.md#previews-de-pull-request) i la
 classificació de les ordres a
-[`docs/deployment.md`](deployment.md#previews-de-pull-request-t63).
+[`docs/operations/previews.md`](operations/previews.md#ordres-de-mountain-preview).
 
 **Especificació:**
-[`docs/specs/phase-6-pull-request-previews.md`](specs/phase-6-pull-request-previews.md).
+[`docs/specs/phase-6/phase-6-pull-request-previews.md`](specs/phase-6/phase-6-pull-request-previews.md).
 
 **Objectiu:** decidir i implementar previews de pull request aïllades, efímeres
 i segures, revisant si Cloudflare, un wildcard DNS o una alternativa més simple
@@ -320,12 +319,11 @@ són realment necessaris.
 
 - La decisió de DNS, TLS, domini, hosting i proveïdor està justificada i disposa
   d'ADR si canvia una frontera arquitectònica.
-- Una PR pròpia o de fork no exposa secrets ni permisos de producció, utilitza un
-  runner efímer i requereix autorització abans de publicar-se.
+- Només es publiquen previews de branques pròpies autoritzades. El build utilitza
+  un runner efímer sense secrets ni permisos de producció.
 - El publicador verifica manifest, digests i paths sense executar codi no fiable.
-- Les previews utilitzen un domini registrable separat, queden identificades com
-  a no-producció, declaren `noindex, nofollow, noarchive` i no comparteixen
-  cookies, caches ni zona DNS editable amb producció.
+- Les previews comparteixen domini registrable amb producció, però tenen un
+  origen separat per PR i els controls de l'[ADR 0009](decisions/0009-pr-previews-same-domain-and-own-branches.md).
 - La creació, actualització, caducitat, tancament, revocació i neteja són
   idempotents i estan documentades.
 
@@ -365,54 +363,18 @@ editorial ni exposar contingut privat.
 
 ## Fase 8: Agent de desenvolupament i consulta
 
+**Estat:** En curs. El servei té una base operativa i les correccions de
+[l'auditoria](specs/agent-audit-remediation.md) estan fusionades. El seguiment
+de la validació operativa continua a l'especificació de la fase.
+
 **Especificació:**
-[`docs/specs/phase-8-editorial-assistance.md`](specs/phase-8-editorial-assistance.md).
-Es conserva el camí històric després de la revisió d'abast del 6 de novembre de 2026.
+[`docs/specs/phase-8/phase-8-editorial-assistance.md`](specs/phase-8/phase-8-editorial-assistance.md).
 
-**Objectiu:** oferir sessions compartides de consulta i desenvolupament al VPS
-sobre el codi i el contingut del projecte, sense substituir Git ni la revisió
-humana. És una ampliació del perfil editorial: T8.2 ha obtingut l'ADR que
-esmena les fronteres vigents, inclosa l'esmena de merge demanat explícitament
-(PR #183) i l'esmena de l'ADR 0009 per a la petició delegada de previews. Els
-controls descrits s'han de verificar abans d'habilitar els permisos nous.
-La T8.3 prepara una base operativa que porta una tasca petita de Telegram fins
-al repositori i una PR. Les comprovacions essencials de seguretat precedeixen
-l'activació del pilot; els casos addicionals es validen amb la base en marxa a
-les entregues posteriors.
-
-**Abast:**
-
-- Telegram privat amb temes de fòrum: cada tema és una sessió, no una tasca
-  única. Qualsevol membre del grup pot consultar i encarregar canvis amb
-  llenguatge natural, mantenint l'autor de cada instrucció.
-- Consultar sense crear branques i encadenar feines dins d'una sessió. Reprendre
-  una feina des d'un altre fil amb branca/PR, descripció, especificació i ADR.
-- Editar codi i contingut, executar proves, fer commits i push i obrir o
-  actualitzar PR sense confirmacions intermèdies per a una implementació
-  encarregada. Amb CI verda, una persona del grup pot demanar al fil que
-  l'agent sol·liciti la preview amb el seu compte de GitHub.
-- Fusionar la PR quan un membre verificat ho demana explícitament al fil amb el
-  commit ja validat i totes les comprovacions obligatòries en verd; sense
-  aquesta petició, l'agent no fusiona i mai no activa auto-merge.
-- Avisar de solapaments sense bloquejar per aquest fet, amb entorns separats i
-  preservació dels canvis d'altres sessions.
-- Comparar runtimes i integracions per simplicitat i manteniment abans de
-  triar-ne un, sense exigir web pròpia ni gestor de tasques.
-- Afegir atribució privada, revocació per pertinença al grup, recuperació i
-  aturada d'emergència, amb l'agent aïllat de producció.
-
-**Criteris de tancament:**
-
-- L'ADR i els controls de permisos ampliats estan aprovats. L'agent només
-  fusiona amb la petició explícita d'un membre verificat i el commit validat;
-  no fa push a `main`, no desplega ni accedeix a secrets de producció.
-- Les sessions compartides, les consultes i la represa de PR entre fils estan
-  provades sense sobreescriure treball aliè ni duplicar accions en un reinici.
-- Cada instrucció és atribuïble a una persona al registre privat; les
-  implementacions són revisables a Git i a les PR.
-- L'agent només demana una preview amb CI verda i una petició explícita d'un
-  membre verificat del grup. Una CI vermella no activa cap preview ni genera
-  canvis parcials a producció.
+**Objectiu:** oferir sessions privades de consulta i desenvolupament a Telegram
+sense substituir Git ni la revisió humana. El
+[README de l'agent](../tools/server/agent/README.md) descriu el comportament
+implementat. L'[ADR 0013](decisions/0013-private-development-agent-boundary.md#decisió-vigent)
+fixa els permisos.
 
 ## Decisions Pendents Abans De Les Fases Posteriors
 
@@ -420,6 +382,5 @@ les entregues posteriors.
   els textos de privacitat.
 - Tractament de privacitat dels vídeos de YouTube abans del primer desplegament.
 - Política de conservació de logs i límits d'ús del futur xat públic.
-- Retenció i esborrat de converses, sessions i registre de l'agent de
-  desenvolupament i consulta: T8.2 n'avalua les capacitats segons l'eina triada i
-  registra la decisió o els punts pendents, sense fixar ara cap termini.
+- Revisar la [retenció de l'agent privat](operations/agent.md#retenció) quan es
+  compleixi alguna de les condicions del runbook.

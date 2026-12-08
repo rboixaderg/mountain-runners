@@ -7,6 +7,7 @@ import {
 } from "./github.mjs";
 
 const commit = "a".repeat(40);
+const baseCommit = "b".repeat(40);
 
 function pullRequestResponse(overrides = {}) {
   return {
@@ -20,7 +21,7 @@ function pullRequestResponse(overrides = {}) {
       ref: "feat/example",
       repo: { full_name: "example/project" },
     },
-    base: { ref: "main" },
+    base: { ref: "main", sha: baseCommit },
     html_url: "https://github.com/example/project/pull/123",
     ...overrides,
   };
@@ -68,238 +69,6 @@ test("reads every page of check runs pinned to the exact commit", async () => {
       page: String(page),
     })),
   );
-});
-
-test("reads bounded job logs without forwarding credentials to the signed URL", async () => {
-  const requests = [];
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url, options) => {
-      requests.push({ url, options });
-      if (requests.length === 1) {
-        return new Response(null, {
-          status: 302,
-          headers: {
-            location:
-              "https://example.blob.core.windows.net/log?signature=synthetic",
-          },
-        });
-      }
-      return new Response("project output");
-    },
-  });
-  assert.equal(
-    await github.getWorkflowJobLog({ jobIdentifier: 12 }),
-    "project output",
-  );
-  assert.equal(
-    requests[0].url,
-    "https://api.github.com/repos/example/project/actions/jobs/12/logs",
-  );
-  assert.equal(requests[0].options.redirect, "manual");
-  assert.equal(requests[1].options.headers, undefined);
-  assert.equal(requests[1].options.redirect, "error");
-});
-
-test("rejects untrusted job log redirects and oversized log bodies", async () => {
-  let calls = 0;
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async () => {
-      calls += 1;
-      return new Response(null, {
-        status: 302,
-        headers: { location: "https://attacker.example/log" },
-      });
-    },
-  });
-  await assert.rejects(
-    github.getWorkflowJobLog({ jobIdentifier: 12 }),
-    /invalid job log location/u,
-  );
-  assert.equal(calls, 1);
-  const oversized = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url) =>
-      url.startsWith("https://api.github.com/")
-        ? new Response(null, {
-            status: 302,
-            headers: { location: "https://example.blob.core.windows.net/log" },
-          })
-        : new Response("x".repeat(1024 * 1024 + 1)),
-  });
-  await assert.rejects(
-    oversized.getWorkflowJobLog({ jobIdentifier: 12 }),
-    /size limit/u,
-  );
-});
-
-test("reads the workflow run attempt for the pinned commit", async () => {
-  let calls = 0;
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url) => {
-      calls += 1;
-      assert.equal(
-        url,
-        "https://api.github.com/repos/example/project/actions/runs/34",
-      );
-      return {
-        ok: true,
-        json: async () => ({
-          id: 34,
-          head_sha: commit,
-          run_attempt: 2,
-          status: "completed",
-        }),
-      };
-    },
-  });
-  assert.equal(
-    (await github.getWorkflowRun({ runIdentifier: 34, commit })).run_attempt,
-    2,
-  );
-  await assert.rejects(
-    github.getWorkflowRun({ runIdentifier: 0, commit }),
-    /identifier/u,
-  );
-  await assert.rejects(
-    github.getWorkflowRun({ runIdentifier: 34, commit: "b".repeat(40) }),
-    /invalid workflow run/u,
-  );
-  assert.equal(calls, 2);
-});
-
-test("matches a check run to the repository job and exact commit", async () => {
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async () => ({
-      ok: true,
-      json: async () => ({
-        id: 12,
-        run_id: 34,
-        run_attempt: 1,
-        steps: [],
-        head_sha: commit,
-        check_run_url:
-          "https://api.github.com/repos/example/project/check-runs/56",
-      }),
-    }),
-  });
-  const checkRun = {
-    id: 56,
-    details_url: "https://github.com/example/project/actions/runs/34/job/12",
-  };
-  assert.equal((await github.getCheckRunJob({ checkRun, commit })).id, 12);
-  assert.equal(
-    await github.getCheckRunJob({ checkRun: { ...checkRun, id: 57 }, commit }),
-    null,
-  );
-  assert.equal(
-    await github.getCheckRunJob({
-      checkRun: {
-        ...checkRun,
-        details_url:
-          "https://attacker.example/example/project/actions/runs/34/job/12",
-      },
-      commit,
-    }),
-    null,
-  );
-  assert.equal(
-    await github.getCheckRunJob({ checkRun, commit: "b".repeat(40) }),
-    null,
-  );
-});
-
-test("reads a workflow job and rejects invalid identities", async () => {
-  const requests = [];
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url) => {
-      requests.push(url);
-      return {
-        ok: true,
-        json: async () => ({ id: 12, run_id: 34, run_attempt: 1, steps: [] }),
-      };
-    },
-  });
-  await assert.rejects(
-    github.getWorkflowJob({ jobIdentifier: "12" }),
-    /identifier/u,
-  );
-  assert.equal((await github.getWorkflowJob({ jobIdentifier: 12 })).run_id, 34);
-  assert.deepEqual(requests, [
-    "https://api.github.com/repos/example/project/actions/jobs/12",
-  ]);
-  await assert.rejects(
-    github.getWorkflowJob({ jobIdentifier: 13 }),
-    /invalid workflow job/u,
-  );
-});
-
-test("reruns failed jobs only for a valid workflow run identifier", async () => {
-  const requests = [];
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url, options) => {
-      requests.push({ url, method: options.method });
-      return { ok: true, status: 204 };
-    },
-  });
-  for (const runIdentifier of [0, -1, "123", 1.5]) {
-    await assert.rejects(
-      github.rerunFailedJobs({ runIdentifier }),
-      /identifier/u,
-    );
-  }
-  assert.equal(requests.length, 0);
-  await github.rerunFailedJobs({ runIdentifier: 123 });
-  assert.deepEqual(requests, [
-    {
-      url: "https://api.github.com/repos/example/project/actions/runs/123/rerun-failed-jobs",
-      method: "POST",
-    },
-  ]);
-});
-
-test("accepts a 201 rerun response without a JSON body", async () => {
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async () => ({
-      ok: true,
-      status: 201,
-      json: async () => {
-        throw new SyntaxError("empty response");
-      },
-    }),
-  });
-  await github.rerunFailedJobs({ runIdentifier: 123 });
-});
-
-test("propagates a rerun API error without repeating the request", async () => {
-  let calls = 0;
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async () => {
-      calls += 1;
-      throw new Error("network unavailable");
-    },
-  });
-  await assert.rejects(
-    github.rerunFailedJobs({ runIdentifier: 123 }),
-    /network unavailable/u,
-  );
-  assert.equal(calls, 1);
 });
 
 test("reads every page of legacy commit statuses pinned to the commit", async () => {
@@ -536,6 +305,101 @@ test("rejects a pull request response without draft, base or merged flags", asyn
       github.getPullRequest({ number: 123 }),
       /invalid pull request response/u,
     );
+  }
+});
+
+function compareClient(response) {
+  const requests = [];
+  const github = new GitHubTrust({
+    token: "synthetic",
+    repository: "example/project",
+    fetchImpl: async (url) => {
+      requests.push(url);
+      return { ok: true, json: async () => response };
+    },
+  });
+  return { github, requests };
+}
+
+test("reads the changed paths of the pinned commit against main, with both names of a rename", async () => {
+  const { github, requests } = compareClient({
+    files: [
+      { filename: "a.yaml" },
+      { filename: "new.yaml", previous_filename: "old.mjs" },
+      { filename: "gone.yaml", status: "removed" },
+    ],
+  });
+
+  assert.deepEqual(await github.getChangedPaths({ commit }), {
+    paths: ["a.yaml", "new.yaml", "old.mjs", "gone.yaml"],
+    presentPaths: ["a.yaml", "new.yaml"],
+  });
+  assert.deepEqual(
+    requests.map((url) => new URL(url).pathname),
+    [`/repos/example/project/compare/main...${commit}`],
+  );
+});
+
+test("accepts the longest changed file list that is surely complete", async () => {
+  const { github } = compareClient({
+    files: Array.from({ length: 299 }, (_, index) => ({
+      filename: `${index}`,
+    })),
+  });
+
+  const { paths } = await github.getChangedPaths({ commit });
+
+  assert.equal(paths.length, 299);
+});
+
+test("reads the modes of the tree of the pinned commit", async () => {
+  const { github, requests } = compareClient({
+    truncated: false,
+    tree: [
+      { path: "a.yaml", mode: "100644" },
+      { path: "link.yaml", mode: "120000" },
+    ],
+  });
+
+  assert.deepEqual(
+    await github.getTreeModes({ commit }),
+    new Map([
+      ["a.yaml", "100644"],
+      ["link.yaml", "120000"],
+    ]),
+  );
+  assert.deepEqual(
+    requests.map((url) => {
+      const { pathname, search } = new URL(url);
+      return `${pathname}${search}`;
+    }),
+    [`/repos/example/project/git/trees/${commit}?recursive=1`],
+  );
+});
+
+test("rejects a commit tree that is invalid or truncated", async () => {
+  for (const response of [
+    {},
+    { truncated: true, tree: [] },
+    { truncated: false },
+  ]) {
+    const { github } = compareClient(response);
+    await assert.rejects(github.getTreeModes({ commit }), /commit tree/u);
+  }
+});
+
+test("rejects a changed file list that is invalid or may be truncated", async () => {
+  for (const response of [
+    {},
+    { files: [{}] },
+    {
+      files: Array.from({ length: 300 }, (_, index) => ({
+        filename: `${index}`,
+      })),
+    },
+  ]) {
+    const { github } = compareClient(response);
+    await assert.rejects(github.getChangedPaths({ commit }), /changed files/u);
   }
 });
 
@@ -831,13 +695,9 @@ test("reads every page of pull request comments and fails closed past the limit"
       },
     }),
   });
-  const since = "2026-11-14T10:00:00Z";
-  assert.equal(
-    (await github.listIssueComments({ number: 123, since })).length,
-    101,
-  );
+  assert.equal((await github.listIssueComments({ number: 123 })).length, 101);
   for (const url of requested) {
-    assert.equal(new URL(url).searchParams.get("since"), since);
+    assert.equal(new URL(url).searchParams.has("since"), false);
   }
 
   const endless = new GitHubTrust({
@@ -850,7 +710,7 @@ test("reads every page of pull request comments and fails closed past the limit"
     }),
   });
   await assert.rejects(
-    endless.listIssueComments({ number: 123, since: "2026-11-14T10:00:00Z" }),
+    endless.listIssueComments({ number: 123 }),
     /pagination limit exceeded/u,
   );
 
@@ -860,23 +720,7 @@ test("reads every page of pull request comments and fails closed past the limit"
     fetchImpl: async () => ({ ok: true, json: async () => ({}) }),
   });
   await assert.rejects(
-    invalid.listIssueComments({ number: 123, since: "2026-11-14T10:00:00Z" }),
+    invalid.listIssueComments({ number: 123 }),
     /invalid comments response/u,
   );
-});
-
-test("lists every comment of a pull request when no start is given", async () => {
-  const requested = [];
-  const github = new GitHubTrust({
-    token: "synthetic",
-    repository: "example/project",
-    fetchImpl: async (url) => {
-      requested.push(url);
-      return { ok: true, json: async () => [{ id: 1 }] };
-    },
-  });
-  assert.deepEqual(await github.listIssueComments({ number: 123 }), [
-    { id: 1 },
-  ]);
-  assert.equal(new URL(requested[0]).searchParams.has("since"), false);
 });

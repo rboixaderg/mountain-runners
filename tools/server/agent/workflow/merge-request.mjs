@@ -1,16 +1,22 @@
-// Deterministic `/merge` on request (T8.4).
+// Deterministic merge on request (T8.4) and with two buttons.
 //
 // A verified person asks with the literal command `/merge`, `/merge <PR>` or
-// `/merge <PR> <SHA>` to merge the pull request the topic last reported as
-// green. Prose is never a merge and the model never sees the command. The
-// service pins the request to the commit it last reported to that topic,
-// verifies the person's membership again, re-reads the pull request and its
-// required checks and only then asks GitHub for a squash merge of exactly that
-// commit, with its own credential.
+// `/merge <PR> <SHA>` to merge the pull request and commit of the newest
+// confirmed and delivered preview notice of the topic. The same person may press
+// «Publicar al web» on that notice: the service then asks its fixed question with
+// «Sí, publicar a producció» and «Cancel·lar», and only that person's click on
+// that question authorizes the same merge. A button carries one server action and
+// nothing else: the pull request and the commit always come from the records the
+// service wrote. Free text authorizes neither step, and the model never sees a
+// click. Prose is never a merge. A green CI result is not delivery. The service
+// pins the request to the notice, verifies the person's membership again, re-reads
+// the pull request, its preview label and its required checks and only then asks
+// GitHub for a squash merge of exactly that commit, with its own credential.
 //
 // The request is durable before the merge call. A result that is not known is
 // never repeated: the next request, or the next start, reads the pull request
-// first and closes the request as merged only if GitHub shows it merged.
+// first and closes the request as merged only if GitHub shows it merged. A
+// request that clears an unknown result never merges: the person asks again.
 
 import { parseSessionKey } from "telegram-pi-bridge/sessions";
 import {
@@ -19,21 +25,47 @@ import {
   statusClass,
 } from "../repository/github.mjs";
 import { mergeBeginResults } from "../repository/merge-request-store.mjs";
+import { isNoticeMessageIdentifier } from "../repository/publication-store.mjs";
 import {
   defaultRequestTimeoutMilliseconds,
   requestSignal,
   sleep,
 } from "../repository/request-signal.mjs";
-import { mergeReports, shortCommit } from "../policy/development.mjs";
-import { ciResults } from "./ci-watch.mjs";
+import {
+  changesNoInfrastructure,
+  mergeCallbackActions,
+  mergeCallbackAnswers,
+  mergeKeyboards,
+  mergeReports,
+  mergeSynchronizationRequestedAction,
+  pullRequestReviewUrl,
+  shortCommit,
+  turnOutcomes,
+} from "../policy/development.mjs";
 
 const mergeCommandPrefix = "/merge";
 const mergeCommandPattern =
   /^\/merge(?:[ \t]+#?(\d+)(?:[ \t]+([a-f0-9]{40}))?)?$/u;
 const mergeMethod = "squash";
+// The topic merges no symbolic link, submodule or executable file.
+const regularFileMode = "100644";
+// The outcome of an instruction that is a button click, never a merge of its own:
+// a click authorizes nothing by itself and never counts as newer work.
+export const mergeCallbackOutcome = "merge_context";
+const quietCallback = { outcome: mergeCallbackOutcome };
+// A question older than this authorizes nothing.
+export const mergeQuestionLifetimeMilliseconds = 24 * 60 * 60 * 1000;
+
+function isExpiredQuestion(question) {
+  const age = Date.now() - Date.parse(question.created_at);
+  // An unreadable date has no age, so it counts as expired.
+  return !(age < mergeQuestionLifetimeMilliseconds);
+}
+
 const mergeableStates = {
   clean: "clean",
   behind: "behind",
+  dirty: "dirty",
   unknown: "unknown",
 };
 // GitHub computes mergeability lazily: `unknown` is read again a bounded number
@@ -44,12 +76,16 @@ const refusals = {
   usage: "usage",
   membershipRevoked: "membership_revoked",
   membershipUnavailable: "membership_unavailable",
-  noReportedCommit: "no_reported_commit",
-  notGreen: "not_green",
+  noDeliveredPreview: "no_delivered_preview",
+  predatesPreview: "predates_preview",
   otherPullRequest: "other_pull_request",
   commitMismatch: "commit_mismatch",
   newerWork: "newer_work",
   alreadyHandled: "already_handled",
+  invalidQuestion: "invalid_question",
+  questionSendFailed: "question_send_failed",
+  staleNotice: "stale_notice",
+  checksPending: "checks_pending",
   alreadyInProgress: "already_in_progress",
   uncertainPending: "uncertain_pending",
   uncertainClosed: "uncertain_closed",
@@ -59,9 +95,12 @@ const refusals = {
   notMainBase: "not_main_base",
   notMainRepository: "not_main_repository",
   headMoved: "head_moved",
+  previewRevoked: "preview_revoked",
+  noPreviewLabel: "no_preview_label",
   checksNotGreen: "checks_not_green",
   behind: "behind",
   notClean: "not_clean",
+  infrastructureChanges: "infrastructure_changes",
   unreadable: "unreadable",
 };
 
@@ -102,11 +141,29 @@ function rowTarget(row) {
   };
 }
 
+/**
+ * Whether the delivered preview is still exactly the one a question pins: the
+ * same publication and notice, pull request and commit.
+ */
+function isPinnedDelivery(delivered, pin) {
+  return (
+    delivered?.update_identifier === pin.publicationUpdateIdentifier &&
+    delivered.notice_message_identifier === pin.noticeMessageIdentifier &&
+    delivered.pull_request_number === pin.pullRequestNumber &&
+    delivered.commit_sha === pin.commit
+  );
+}
+
 export function createMergeRequests({
   store,
-  reportedCommits,
+  findDeliveredPreview,
   hasNewerWork,
+  hasInterveningInstructions,
   verifyMembership,
+  // Prepares a branch that is behind main. Called with the request, the trusted
+  // pin `{ pullRequestNumber, commit, branch }` and `{ signal }`; it
+  // returns the result the request ends with.
+  synchronizeBehind,
   github,
   repository,
   requiredChecks,
@@ -115,7 +172,7 @@ export function createMergeRequests({
   requestTimeoutMilliseconds = defaultRequestTimeoutMilliseconds,
   recordTrace = () => {},
   // The text of a report is an effect the next turn of the topic must know.
-  recordServiceNote = () => {},
+  recordServiceNote,
   logger = () => {},
 }) {
   function safeTrace(entry) {
@@ -145,7 +202,7 @@ export function createMergeRequests({
       "merge_refused",
       target ? `${reason} ${describeTarget(target)}` : reason,
     );
-    return { outcome: "answered", report: text };
+    return { outcome: turnOutcomes.answered, report: text };
   }
 
   const refusalTexts = {
@@ -154,9 +211,15 @@ export function createMergeRequests({
     [refusals.notMainBase]: mergeReports.notMainBase,
     [refusals.notMainRepository]: mergeReports.notMainRepository,
     [refusals.headMoved]: mergeReports.headMoved,
+    [refusals.previewRevoked]: mergeReports.previewRevoked,
+    [refusals.noPreviewLabel]: mergeReports.noPreviewLabel,
     [refusals.checksNotGreen]: mergeReports.checksNotGreen,
     [refusals.behind]: mergeReports.behind,
     [refusals.notClean]: mergeReports.notClean,
+    [refusals.infrastructureChanges]: ({ pullRequestNumber }) =>
+      mergeReports.infrastructureChanges({
+        reviewUrl: pullRequestReviewUrl({ repository, pullRequestNumber }),
+      }),
     [refusals.unreadable]: mergeReports.unreadable,
   };
 
@@ -209,6 +272,9 @@ export function createMergeRequests({
       return refusals.notMainRepository;
     }
     if (pullRequest.headSha !== target.commit) return refusals.headMoved;
+    // A maintainer's revocation wins over the label in the final live read.
+    if (pullRequest.previewRevoked) return refusals.previewRevoked;
+    if (!pullRequest.previewLabeled) return refusals.noPreviewLabel;
     // An unreadable mergeability makes the check reads pointless.
     if (pullRequest.mergeableState === mergeableStates.unknown) {
       return refusals.unreadable;
@@ -219,17 +285,44 @@ export function createMergeRequests({
         return null;
       case mergeableStates.behind:
         return refusals.behind;
+      case mergeableStates.dirty:
+        // GitHub reports conflicts with main as dirty, not behind. The
+        // synchronizer verifies ancestry before changing the worktree.
+        return refusals.behind;
       default:
         return refusals.notClean;
     }
   }
 
+  /** Whether the topic may merge what the pinned commit changes. */
+  async function readTopicMergeable(commit, signal) {
+    const { paths, presentPaths } = await github.getChangedPaths({
+      commit,
+      signal: requestSignal(signal, requestTimeoutMilliseconds),
+    });
+    if (!changesNoInfrastructure(paths)) return false;
+    const modes = await github.getTreeModes({
+      commit,
+      signal: requestSignal(signal, requestTimeoutMilliseconds),
+    });
+    return presentPaths.every((path) => modes.get(path) === regularFileMode);
+  }
+
   /**
    * Re-read the live state of the pinned commit. The pull request is returned
-   * with its refusal so the reply can use its review URL without a second read.
+   * with its refusal so the reply can use its review URL without a second read,
+   * and with the classification so a click can say whether the checks are still
+   * running or have ended another way.
    */
   async function readMergeState(target, signal) {
     const initial = await readPullRequest(target.pullRequestNumber, signal);
+    // GitHub reports unknown mergeability for merged and closed pull requests.
+    if (initial.merged === true) {
+      return { pullRequest: initial, refusal: refusals.alreadyMerged };
+    }
+    if (initial.state !== "open") {
+      return { pullRequest: initial, refusal: refusals.notOpen };
+    }
     if (initial.mergeableState === mergeableStates.unknown) {
       return { pullRequest: initial, refusal: refusals.unreadable };
     }
@@ -242,7 +335,19 @@ export function createMergeRequests({
     });
     const pullRequest = live.pullRequest;
     const refusal = refusalFor(pullRequest, target, live.classification);
-    return { pullRequest, refusal };
+    // A branch that would be synchronised is checked too: a change the topic
+    // cannot merge never gets a synchronisation or a new preview.
+    if (refusal !== null && refusal !== refusals.behind) {
+      return { pullRequest, refusal, classification: live.classification };
+    }
+    if (!(await readTopicMergeable(target.commit, signal))) {
+      return {
+        pullRequest,
+        refusal: refusals.infrastructureChanges,
+        classification: live.classification,
+      };
+    }
+    return { pullRequest, refusal, classification: live.classification };
   }
 
   function readPullRequestOf(pullRequestNumber, signal) {
@@ -271,8 +376,7 @@ export function createMergeRequests({
    * The unknown PUT was pinned to the row's commit with `sha`, so once the head
    * has moved and GitHub shows the pull request unmerged, that merge can no
    * longer happen. The explicit SHA of the current head, from a verified member,
-   * is then the decision ADR 0013 requires; the full request still binds it to
-   * the last reported green commit.
+   * is then the decision ADR 0013 requires to reconcile, not to merge.
    */
   function confirmationTarget(row, pullRequest) {
     if (pullRequest.headSha === row.commit_sha) {
@@ -283,27 +387,30 @@ export function createMergeRequests({
 
   /**
    * The request this one must settle before anything else: an earlier merge of
-   * the same pull request with an unknown result. Reading the pull request
-   * decides: merged closes the row; closed without merging closes it for good; an
-   * open one waits for the person, who clears it with the strict
+   * the same pull request, in this topic, with an unknown result. Reading the
+   * pull request decides: merged closes the row; closed without merging closes
+   * it for good; an open one waits for the person, who clears it with the strict
    * `/merge <PR> <SHA>` of the row's commit, or of the current head once it has
-   * moved.
+   * moved. A short form only reads that result and never clears it.
    *
    * Returns `{ answer }` when the request ends here, `{ cleared }` with the
-   * confirmed target when the row was cleared, or null when the pull request has
-   * no unknown result. With `clearOnly`, an open pull request whose target the
-   * person did not confirm returns null: the caller's own refusal of the
-   * reported commit is then the answer, never the unknown-result reminder.
+   * confirmed target when the row was cleared, or null when this topic has no
+   * unknown result for the pull request. A cleared row never merges from the
+   * same request.
    */
   async function settleUncertain(
     request,
     pullRequestNumber,
     command,
-    { signal, clearOnly = false } = {},
+    { signal } = {},
   ) {
     const row = store
       .uncertain()
-      .find((candidate) => candidate.pull_request_number === pullRequestNumber);
+      .find(
+        (candidate) =>
+          candidate.pull_request_number === pullRequestNumber &&
+          candidate.session_key === request.sessionKey,
+      );
     if (row === undefined) {
       return null;
     }
@@ -330,7 +437,7 @@ export function createMergeRequests({
       tryRecord(() => closeAsReconciled(row, pullRequest.mergeCommitSha));
       return {
         answer: {
-          outcome: "answered",
+          outcome: turnOutcomes.answered,
           report: mergeReports.reconciled({
             pullRequestNumber: row.pull_request_number,
             mergeCommit: pullRequest.mergeCommitSha,
@@ -353,10 +460,8 @@ export function createMergeRequests({
       };
     }
     const confirmation = confirmationTarget(row, pullRequest);
+    // A short form names no commit, so it can never confirm and clear the row.
     if (command.commit !== confirmation.commit) {
-      if (clearOnly) {
-        return null;
-      }
       return {
         answer: refuse(
           request,
@@ -367,9 +472,8 @@ export function createMergeRequests({
       };
     }
     // The person confirmed the commit: GitHub does not show the unknown result
-    // merged, so the row ends and the full request goes on from scratch. A row
-    // that cannot be closed still blocks the request: it must never be passed
-    // with the unknown result still open.
+    // merged, so the row ends. A row that cannot be closed still blocks the
+    // request: it must never be passed with the unknown result still open.
     if (!tryRecord(() => store.markNotMerged(row.update_identifier))) {
       return {
         answer: refuse(
@@ -383,72 +487,26 @@ export function createMergeRequests({
     traceRequest(
       request,
       "merge_uncertain_cleared",
-      describeTarget(rowTarget(row)),
+      describeTarget(confirmation),
     );
     return { cleared: confirmation };
   }
 
-  /** The merge commit of a pull request GitHub shows merged, or null. */
-  async function readMergedPullRequest(pullRequestNumber, signal) {
-    try {
-      const pullRequest = await readPullRequestOf(pullRequestNumber, signal);
-      return pullRequest.merged ? pullRequest : null;
-    } catch (error) {
-      signal?.throwIfAborted();
-      logger(
-        "merge_read_failed",
-        error instanceof Error ? error.name : "unknown",
-      );
-      return null;
-    }
-  }
-
-  /** Resolve the pull request and commit this topic last reported as green. */
-  async function resolveReported(request, command, reported, signal) {
-    if (reported === undefined) {
+  /** Resolve the pull request and commit of the newest delivered preview. */
+  function resolveDelivered(request, command, delivered) {
+    if (delivered === undefined) {
       return {
         answer: refuse(
           request,
-          refusals.noReportedCommit,
-          mergeReports.noReportedCommit,
+          refusals.noDeliveredPreview,
+          mergeReports.noDeliveredPreview,
         ),
       };
     }
     const target = {
-      pullRequestNumber: reported.pull_request_number,
-      commit: reported.commit_sha,
+      pullRequestNumber: delivered.pull_request_number,
+      commit: delivered.commit_sha,
     };
-    // After a merge the closed-pull-request notice is the topic's last one.
-    if (reported.result === ciResults.pullRequestClosed) {
-      const mergedPullRequest = await readMergedPullRequest(
-        target.pullRequestNumber,
-        signal,
-      );
-      if (mergedPullRequest !== null) {
-        return {
-          answer: refuse(
-            request,
-            refusals.alreadyMerged,
-            mergeReports.alreadyMerged({
-              pullRequestNumber: target.pullRequestNumber,
-              mergeCommit: mergedPullRequest.mergeCommitSha,
-              pullRequestUrl: mergedPullRequest.htmlUrl,
-            }),
-            target,
-          ),
-        };
-      }
-    }
-    if (reported.result !== ciResults.success) {
-      return {
-        answer: refuse(
-          request,
-          refusals.notGreen,
-          mergeReports.notGreen(target),
-          target,
-        ),
-      };
-    }
     if (
       command.pullRequestNumber !== undefined &&
       command.pullRequestNumber !== target.pullRequestNumber
@@ -496,8 +554,7 @@ export function createMergeRequests({
   /** Record the end of a merge whose result is known; the answer never depends on it. */
   function tryRecord(recordEnd) {
     try {
-      recordEnd();
-      return true;
+      return recordEnd() !== false;
     } catch (error) {
       logger(
         "merge_state_failed",
@@ -519,18 +576,24 @@ export function createMergeRequests({
       // the pull request, so the answer is the unknown-result one.
       if (tryRecord(() => store.markFailed(request.updateIdentifier))) {
         return {
-          outcome: "answered",
+          outcome: turnOutcomes.answered,
           report: mergeReports.failed(target),
         };
       }
-      return { outcome: "answered", report: mergeReports.uncertain(target) };
+      return {
+        outcome: turnOutcomes.answered,
+        report: mergeReports.uncertain(target),
+      };
     }
     // The merge may or may not have happened: it is never requested again
     // blindly, and the next request reads the pull request first.
     logger("merge_uncertain", error instanceof Error ? error.name : "unknown");
     traceRequest(request, "merge_uncertain", describeTarget(target));
     tryRecord(() => store.markUncertain(request.updateIdentifier));
-    return { outcome: "answered", report: mergeReports.uncertain(target) };
+    return {
+      outcome: turnOutcomes.answered,
+      report: mergeReports.uncertain(target),
+    };
   }
 
   async function requestMerge(request, target, signal, pullRequestUrl) {
@@ -561,18 +624,14 @@ export function createMergeRequests({
       store.markMerged(request.updateIdentifier, merged.mergeCommitSha),
     );
     return {
-      outcome: "answered",
+      outcome: turnOutcomes.answered,
       report: saved
         ? mergeReports.merged(report)
         : mergeReports.mergedUnsaved(report),
     };
   }
 
-  /** The instruction runner calls this for a recognised merge command. */
-  async function handle(request, command, { signal } = {}) {
-    if (!command.valid) {
-      return refuse(request, refusals.usage, mergeReports.usage);
-    }
+  async function membershipRefusal(request, signal) {
     // The membership is verified before GitHub is asked anything: a person who
     // left the group can neither merge nor make the service read a pull request
     // for them.
@@ -594,49 +653,112 @@ export function createMergeRequests({
         mergeReports.membershipRevoked,
       );
     }
+    return null;
+  }
 
-    const reported = reportedCommits.lastReported(request.sessionKey);
-    const { target, answer } = await resolveReported(
-      request,
-      command,
-      reported,
-      signal,
-    );
-    if (answer) {
-      // A strict form that names the current head clears the unknown result even
-      // when the last report still names the previous commit. The head moved
-      // before its own report, so without this the person could never settle the
-      // row; the new head still needs its green report to be merged.
-      if (command.commit !== undefined) {
-        const settled = await settleUncertain(
-          request,
-          command.pullRequestNumber,
-          command,
-          { signal, clearOnly: true },
-        );
-        if (settled?.answer) return settled.answer;
-        if (settled?.cleared) {
-          return refuse(
-            request,
-            refusals.headMoved,
-            mergeReports.headMoved(settled.cleared),
-            settled.cleared,
-          );
-        }
+  /** The instruction runner calls this for a recognised merge command. */
+  async function handle(request, command, { signal } = {}) {
+    if (!command.valid) {
+      return refuse(request, refusals.usage, mergeReports.usage);
+    }
+    const denied = await membershipRefusal(request, signal);
+    if (denied !== null) return denied;
+
+    const delivered = findDeliveredPreview(request.sessionKey) ?? undefined;
+    // The unknown result of this topic's pull request is settled first: a short
+    // form only reads it, and only the full form clears it. Neither clears and
+    // merges in the same request.
+    const pullRequestNumber =
+      command.pullRequestNumber ?? delivered?.pull_request_number;
+    if (pullRequestNumber !== undefined) {
+      const settled = await settleUncertain(
+        request,
+        pullRequestNumber,
+        command,
+        { signal },
+      );
+      if (settled?.answer) return settled.answer;
+      if (settled?.cleared) {
+        return {
+          outcome: turnOutcomes.answered,
+          report: mergeReports.uncertainCleared(settled.cleared),
+        };
       }
+    }
+    return mergeDelivered(request, command, delivered, signal, {
+      requireAfterNotice: true,
+    });
+  }
+
+  /** Hand the pinned pull request to the injected synchronisation, never merging. */
+  async function synchronize(request, target, pullRequest, signal) {
+    try {
+      recordTrace({
+        updateIdentifier: request.updateIdentifier,
+        authorIdentifier: request.authorIdentifier,
+        sessionKey: request.sessionKey,
+        action: mergeSynchronizationRequestedAction,
+        detail: describeTarget(target),
+      });
+      return await synchronizeBehind(
+        request,
+        {
+          ...target,
+          branch: pullRequest.headRef,
+        },
+        { signal },
+      );
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger(
+        "merge_sync_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+      return refuse(
+        request,
+        refusals.behind,
+        refusalTexts[refusals.behind](target),
+        target,
+      );
+    }
+  }
+
+  /**
+   * A queued `/merge` written before the delivered notice cannot have seen it.
+   * Telegram message identifiers grow within a chat, so the request must be
+   * newer than the notice; a missing identifier fails closed.
+   */
+  function predatesNotice(request, delivered) {
+    return !(
+      Number.isSafeInteger(request.messageIdentifier) &&
+      request.messageIdentifier > delivered.notice_message_identifier
+    );
+  }
+
+  function refusePredating(request, target) {
+    return refuse(
+      request,
+      refusals.predatesPreview,
+      mergeReports.noDeliveredPreview,
+      target,
+    );
+  }
+
+  async function mergeDelivered(
+    request,
+    command,
+    delivered,
+    signal,
+    { requireAfterNotice = false } = {},
+  ) {
+    const { target, answer } = resolveDelivered(request, command, delivered);
+    if (answer) {
       return answer;
     }
-    traceRequest(request, "merge_membership_verified", describeTarget(target));
-
-    const settled = await settleUncertain(
-      request,
-      target.pullRequestNumber,
-      command,
-      { signal },
-    );
-    if (settled?.answer) {
-      return settled.answer;
+    if (requireAfterNotice && predatesNotice(request, delivered)) {
+      return refusePredating(request, target);
     }
+    traceRequest(request, "merge_membership_verified", describeTarget(target));
 
     let mergeState;
     try {
@@ -652,13 +774,52 @@ export function createMergeRequests({
     if (mergeState.refusal === refusals.alreadyMerged) {
       return alreadyMergedAnswer(request, target, mergeState.pullRequest);
     }
-    if (mergeState.refusal !== null) {
+    const behind = mergeState.refusal === refusals.behind;
+    if (mergeState.refusal !== null && !behind) {
       return refuse(
         request,
         mergeState.refusal,
         refusalTexts[mergeState.refusal](target),
         target,
       );
+    }
+
+    // The live reads awaited GitHub. Immediately before the durable request and
+    // the PUT, the delivered preview and the work of the topic are read again:
+    // a newer notice, another pull request or commit, or newer work refuses
+    // instead of merging a state the person no longer confirmed.
+    const current = findDeliveredPreview(request.sessionKey) ?? undefined;
+    const rechecked = resolveDelivered(request, command, current);
+    if (rechecked.answer) {
+      return rechecked.answer;
+    }
+    if (requireAfterNotice && predatesNotice(request, current)) {
+      return refusePredating(request, rechecked.target);
+    }
+    if (
+      current.notice_message_identifier !==
+        delivered.notice_message_identifier ||
+      rechecked.target.pullRequestNumber !== target.pullRequestNumber ||
+      rechecked.target.commit !== target.commit
+    ) {
+      return refuse(
+        request,
+        refusals.noDeliveredPreview,
+        mergeReports.noDeliveredPreview,
+      );
+    }
+    // A behind branch never merges from this request: it is prepared and the
+    // person asks again after the new preview.
+    if (behind) {
+      if (store.hasOpenRequest(target.pullRequestNumber)) {
+        return refuse(
+          request,
+          refusals.alreadyInProgress,
+          mergeReports.alreadyInProgress(target),
+          target,
+        );
+      }
+      return synchronize(request, target, mergeState.pullRequest, signal);
     }
 
     const begun = store.begin({
@@ -692,6 +853,348 @@ export function createMergeRequests({
     );
   }
 
+  /**
+   * The private answer of a click the service does not admit, or undefined when
+   * the click may become an instruction. It runs before the queue, so an
+   * unusable button, another member or a question that already ended consumes
+   * nothing and never reaches the model. Every check is repeated when the click
+   * runs, because the state can change between admission and execution.
+   */
+  function callbackRefusal(callback) {
+    const { callbackData, sessionKey, messageIdentifier, authorIdentifier } =
+      callback;
+    if (callbackData === mergeCallbackActions.publish) {
+      const delivered = findDeliveredPreview(sessionKey) ?? undefined;
+      return delivered?.notice_message_identifier === messageIdentifier
+        ? undefined
+        : mergeCallbackAnswers.staleNotice;
+    }
+    if (
+      callbackData !== mergeCallbackActions.confirm &&
+      callbackData !== mergeCallbackActions.cancel
+    ) {
+      return mergeCallbackAnswers.unknownAction;
+    }
+    const question = store.question({
+      sessionKey,
+      questionMessageIdentifier: messageIdentifier,
+    });
+    if (question === undefined) return mergeCallbackAnswers.invalidQuestion;
+    // Only the person who started the validation uses its buttons.
+    if (question.author_identifier !== authorIdentifier) {
+      return mergeCallbackAnswers.otherMember;
+    }
+    if (question.consumed_at) return mergeCallbackAnswers.usedQuestion;
+    if (isExpiredQuestion(question))
+      return mergeCallbackAnswers.expiredQuestion;
+    return undefined;
+  }
+
+  /**
+   * Remove the buttons of a question that ended. Telegram can refuse the edit,
+   * and that never changes the result of the action the person already took.
+   */
+  async function clearKeyboard(sessionKey, messageIdentifier, signal) {
+    const { chatIdentifier } = parseSessionKey(sessionKey);
+    try {
+      await telegram.editMessageReplyMarkup({
+        chatIdentifier,
+        messageIdentifier,
+        replyMarkup: mergeKeyboards.removed,
+        signal,
+      });
+    } catch (error) {
+      logger(
+        "merge_keyboard_clear_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+    }
+  }
+
+  /**
+   * Send the fixed question of a pinned preview and store it only after Telegram
+   * confirmed the message: a failed or unknown send leaves no valid question. The
+   * question carries the two buttons of the closed decision.
+   */
+  async function askQuestion(request, delivered, target, { signal } = {}) {
+    const key = {
+      sessionKey: request.sessionKey,
+      noticeMessageIdentifier: delivered.notice_message_identifier,
+      authorIdentifier: request.authorIdentifier,
+    };
+    // Each click asks again: the unanswered question it replaces, expired or
+    // not, stops being valid.
+    store.retireQuestion(key);
+    const pin = {
+      ...target,
+      publicationUpdateIdentifier: delivered.update_identifier,
+      noticeMessageIdentifier: delivered.notice_message_identifier,
+    };
+    const stillCurrent = () =>
+      isPinnedDelivery(findDeliveredPreview(request.sessionKey), pin) &&
+      !hasNewerWork(request) &&
+      !store.hasOpenRequest(target.pullRequestNumber);
+    const { chatIdentifier, threadIdentifier } = parseSessionKey(
+      request.sessionKey,
+    );
+    const sent = await telegram.sendMessage({
+      chatIdentifier,
+      messageThreadIdentifier: threadIdentifier,
+      text: mergeReports.question,
+      replyMarkup: mergeKeyboards.question,
+      signal: requestSignal(signal, requestTimeoutMilliseconds),
+    });
+    if (isNoticeMessageIdentifier(sent?.message_id) && stillCurrent()) {
+      const saved = store.saveQuestion({
+        ...key,
+        questionMessageIdentifier: sent.message_id,
+        publicationUpdateIdentifier: delivered.update_identifier,
+        validationUpdateIdentifier: request.updateIdentifier,
+        pullRequestNumber: target.pullRequestNumber,
+        commitSha: target.commit,
+      });
+      if (saved) {
+        traceRequest(
+          request,
+          "merge_question_asked",
+          `#${target.pullRequestNumber} ${target.commit}`,
+        );
+      }
+    }
+    return quietCallback;
+  }
+
+  /**
+   * «Publicar al web» on the current notice: the only path to the question. The
+   * click authorizes nothing by itself, and every value comes from the records
+   * the service wrote.
+   */
+  async function publishFromNotice(request, signal) {
+    const delivered = findDeliveredPreview(request.sessionKey) ?? undefined;
+    if (delivered?.notice_message_identifier !== request.messageIdentifier) {
+      return refuse(request, refusals.staleNotice, mergeReports.staleNotice);
+    }
+    const denied = await membershipRefusal(request, signal);
+    if (denied !== null) return denied;
+    // The topic-wide work guard includes this publication's unreported CI.
+    // Give the specific retry message without letting this click do any work.
+    if (delivered.ci_state === "pending") {
+      return refuse(
+        request,
+        refusals.checksPending,
+        mergeReports.checksPending,
+      );
+    }
+    const { target, answer } = resolveDelivered(request, {}, delivered);
+    if (answer) return answer;
+    if (store.hasOpenRequest(target.pullRequestNumber)) {
+      return refuse(
+        request,
+        refusals.alreadyInProgress,
+        mergeReports.alreadyInProgress(target),
+        target,
+      );
+    }
+    let live;
+    try {
+      live = await readMergeState(target, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger(
+        "merge_question_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+      return refuse(
+        request,
+        refusals.unreadable,
+        mergeReports.unreadable(target),
+        target,
+      );
+    }
+    if (live.refusal === refusals.alreadyMerged) {
+      return alreadyMergedAnswer(request, target, live.pullRequest);
+    }
+    if (live.refusal === refusals.behind) {
+      return synchronize(request, target, live.pullRequest, signal);
+    }
+    if (live.refusal === refusals.checksNotGreen) {
+      // A check that is still running asks the person to press again. One that
+      // ended another way is a refusal.
+      const pending = live.classification?.state === "pending";
+      return refuse(
+        request,
+        pending ? refusals.checksPending : refusals.checksNotGreen,
+        pending
+          ? mergeReports.checksPending
+          : refusalTexts[refusals.checksNotGreen](target),
+        target,
+      );
+    }
+    if (live.refusal !== null) {
+      return refuse(
+        request,
+        live.refusal,
+        refusalTexts[live.refusal](target),
+        target,
+      );
+    }
+    try {
+      return await askQuestion(request, delivered, target, { signal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger(
+        "merge_question_failed",
+        error instanceof Error ? error.name : "unknown",
+      );
+      return refuse(
+        request,
+        refusals.questionSendFailed,
+        mergeReports.questionSendFailed,
+        target,
+      );
+    }
+  }
+
+  /**
+   * «Sí, publicar a producció» on a stored question: the only click that
+   * authorizes a merge. A question that cannot merge any more is answered here,
+   * so a click never reaches a model turn.
+   */
+  async function confirmQuestion(request, signal) {
+    const key = {
+      sessionKey: request.sessionKey,
+      questionMessageIdentifier: request.messageIdentifier,
+      authorIdentifier: request.authorIdentifier,
+    };
+    const question = store.question(key);
+    const answerWithoutMerge = (reason, text) => refuse(request, reason, text);
+    const answerAlreadyHandled = () =>
+      answerWithoutMerge(refusals.alreadyHandled, mergeReports.alreadyHandled);
+    if (question === undefined) {
+      return answerWithoutMerge(
+        refusals.invalidQuestion,
+        mergeReports.invalidQuestion,
+      );
+    }
+    // The question belongs to the person who asked it: another member's click
+    // leaves it usable and is answered privately.
+    if (question.author_identifier !== request.authorIdentifier) {
+      return quietCallback;
+    }
+    if (question.consumed_at) return answerAlreadyHandled();
+    if (isExpiredQuestion(question)) {
+      return answerWithoutMerge(
+        refusals.invalidQuestion,
+        mergeReports.invalidQuestion,
+      );
+    }
+    const denied = await membershipRefusal(request, signal);
+    if (denied !== null) return denied;
+    if (!store.consumeQuestion(key)) return answerAlreadyHandled();
+
+    const target = rowTarget(question);
+    await clearKeyboard(
+      request.sessionKey,
+      key.questionMessageIdentifier,
+      signal,
+    );
+    const delivered = findDeliveredPreview(request.sessionKey);
+    const pin = {
+      ...target,
+      publicationUpdateIdentifier: question.publication_update_identifier,
+      noticeMessageIdentifier: question.notice_message_identifier,
+    };
+    if (
+      !isPinnedDelivery(delivered, pin) ||
+      hasInterveningInstructions({
+        sessionKey: request.sessionKey,
+        afterUpdateIdentifier: question.validation_update_identifier,
+        updateIdentifier: request.updateIdentifier,
+      })
+    ) {
+      return refuse(
+        request,
+        refusals.newerWork,
+        mergeReports.staleQuestion,
+        target,
+      );
+    }
+    if (store.hasOpenRequest(target.pullRequestNumber)) {
+      const settled = await settleUncertain(
+        request,
+        target.pullRequestNumber,
+        {},
+        { signal },
+      );
+      return (
+        settled?.answer ??
+        refuse(
+          request,
+          refusals.alreadyInProgress,
+          mergeReports.alreadyInProgress(target),
+          target,
+        )
+      );
+    }
+    traceRequest(
+      request,
+      "merge_confirmation_used",
+      `#${target.pullRequestNumber} ${target.commit} ${mergeMethod}`,
+    );
+    return mergeDelivered(request, target, delivered, signal);
+  }
+
+  /** «Cancel·lar» on a stored question: it ends the question and merges nothing. */
+  async function cancelQuestion(request, signal) {
+    const key = {
+      sessionKey: request.sessionKey,
+      questionMessageIdentifier: request.messageIdentifier,
+      authorIdentifier: request.authorIdentifier,
+    };
+    const question = store.question(key);
+    if (
+      question === undefined ||
+      question.author_identifier !== request.authorIdentifier ||
+      isExpiredQuestion(question)
+    ) {
+      return quietCallback;
+    }
+    if (!store.consumeQuestion(key)) return quietCallback;
+    await clearKeyboard(
+      request.sessionKey,
+      key.questionMessageIdentifier,
+      signal,
+    );
+    traceRequest(
+      request,
+      "merge_cancelled",
+      `#${question.pull_request_number} ${question.commit_sha}`,
+    );
+    return { outcome: turnOutcomes.answered, report: mergeReports.cancelled };
+  }
+
+  /**
+   * The instruction runner calls this for a button click, before it considers a
+   * model turn. The data selects one server action; an unknown one is answered
+   * here and never becomes work.
+   */
+  async function handleCallback(request, { signal } = {}) {
+    const answered = (result) =>
+      result.outcome === turnOutcomes.uncertain
+        ? result
+        : { ...result, outcome: mergeCallbackOutcome };
+    switch (request.callbackData) {
+      case mergeCallbackActions.publish:
+        return answered(await publishFromNotice(request, signal));
+      case mergeCallbackActions.confirm:
+        return answered(await confirmQuestion(request, signal));
+      case mergeCallbackActions.cancel:
+        return answered(await cancelQuestion(request, signal));
+      default:
+        traceRequest(request, "merge_callback_refused", "unknown_action");
+        return quietCallback;
+    }
+  }
   /**
    * Tell the topic an unknown result it must decide on. A failed send is retried
    * on the next start, so the note carries the identity of the effect: the
@@ -771,5 +1274,10 @@ export function createMergeRequests({
     }
   }
 
-  return { handle, reconcileUncertain };
+  return {
+    handle,
+    handleCallback,
+    callbackRefusal,
+    reconcileUncertain,
+  };
 }

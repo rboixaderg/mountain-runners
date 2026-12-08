@@ -1,25 +1,20 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { test } from "node:test";
-import { CiWatchStore } from "../repository/ci-watch-store.mjs";
+import { PublicationStore } from "../repository/publication-store.mjs";
 import { openIdentifierNames } from "../repository/identifiers.mjs";
 import { MergeRequestStore } from "../repository/merge-request-store.mjs";
 import {
   buildTopicStateText,
   topicStateHeader,
 } from "../policy/development.mjs";
-import { createProjectRunner } from "./project-runner.mjs";
-import { createInstructionRunner } from "./run-instruction.mjs";
-import {
-  createTopicPullRequestFinder,
-  createLiveTopicStateReader,
-} from "./topic-state.mjs";
+import { createTestProjectRunner } from "./test-support/project-runner.mjs";
+import { createLiveTopicStateReader } from "./topic-state.mjs";
+import { createGitRepository } from "../repository/test-support/git-repository.mjs";
+import { publisherComment } from "./test-support/github.mjs";
 
-const executeFile = promisify(execFile);
 const sessionKey = "-1001234567890:7";
 const otherSessionKey = "-1009999999999:3";
 const repositoryName = "rboixaderg/mountain-runners";
@@ -32,27 +27,25 @@ const authorIdentifier = 987654321;
 /** The durable stores of one topic: real SQLite in a temporary directory. */
 function storeFixture(context) {
   const directory = mkdtempSync(join(tmpdir(), "mr-topic-state-"));
-  const ciWatches = new CiWatchStore(join(directory, "ci-watch.sqlite"));
+  const publications = new PublicationStore(join(directory, "ci-watch.sqlite"));
   const mergeRequests = new MergeRequestStore(
     join(directory, "merge-request.sqlite"),
   );
   context.after(() => {
     mergeRequests.close();
-    ciWatches.close();
+    publications.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const findTopicPullRequest = createTopicPullRequestFinder(ciWatches);
   return {
     directory,
-    ciWatches,
+    publications,
     mergeRequests,
-    findTopicPullRequest,
   };
 }
 
 /** The service reported the required checks of a commit to a topic. */
 function reportChecks(
-  ciWatches,
+  publications,
   {
     topic = sessionKey,
     updateIdentifier = 500,
@@ -61,14 +54,14 @@ function reportChecks(
     result = "success",
   } = {},
 ) {
-  ciWatches.add({
+  publications.record({
+    authorIdentifier,
     updateIdentifier,
     sessionKey: topic,
     pullRequestNumber,
     commitSha: commit,
   });
-  ciWatches.beginSend(updateIdentifier, result);
-  ciWatches.finishSend(updateIdentifier);
+  publications.finishCiNotice(updateIdentifier, result);
 }
 
 function labeledPullRequest(headSha = reportedCommit) {
@@ -81,12 +74,12 @@ function labeledPullRequest(headSha = reportedCommit) {
   };
 }
 
-function publisherComment(commit) {
-  return {
-    user: { login: "github-actions[bot]" },
-    body: `<!-- mountain-runners-preview -->\nPreview publicada: ${previewOrigin}\nCommit: \`${commit}\`.`,
-    updated_at: "2026-11-18T10:05:00Z",
-  };
+function reportedComment(commit) {
+  return publisherComment({
+    commit,
+    origin: previewOrigin,
+    updatedAt: "2026-11-18T10:05:00Z",
+  });
 }
 
 /**
@@ -95,7 +88,7 @@ function publisherComment(commit) {
  */
 function liveGithub({
   pullRequest,
-  comments = [publisherComment(reportedCommit)],
+  comments = [reportedComment(reportedCommit)],
 }) {
   const calls = [];
   return {
@@ -118,67 +111,43 @@ function liveGithub({
 }
 
 test("looks up only the newest publication of each topic", (context) => {
-  const { ciWatches, findTopicPullRequest } = storeFixture(context);
-  reportChecks(ciWatches, { updateIdentifier: 500, pullRequestNumber: 239 });
-  reportChecks(ciWatches, { updateIdentifier: 501, pullRequestNumber: 245 });
-  reportChecks(ciWatches, {
+  const { publications } = storeFixture(context);
+  reportChecks(publications, { updateIdentifier: 500, pullRequestNumber: 239 });
+  reportChecks(publications, { updateIdentifier: 501, pullRequestNumber: 245 });
+  reportChecks(publications, {
     topic: otherSessionKey,
     updateIdentifier: 502,
     pullRequestNumber: 246,
   });
 
-  assert.equal(findTopicPullRequest(sessionKey), 245);
-  assert.equal(findTopicPullRequest(otherSessionKey), 246);
-  assert.equal(findTopicPullRequest("-1000000000000:1"), null);
+  assert.equal(publications.topicPullRequestNumber(sessionKey), 245);
+  assert.equal(publications.topicPullRequestNumber(otherSessionKey), 246);
+  assert.equal(publications.topicPullRequestNumber("-1000000000000:1"), null);
 });
-
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
 
 /**
  * One temporary repository plus the durable stores of the service: the state a
  * real turn reads, without GitHub, Telegram or a model.
  */
 async function turnFixture(context) {
-  const directory = mkdtempSync(join(tmpdir(), "mr-topic-state-turn-"));
-  const origin = join(directory, "origin.git");
-  const repository = join(directory, "repository");
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, repository]);
-  writeFileSync(join(repository, "README.md"), "synthetic\n");
-  await git(repository, ["add", "README.md"]);
-  await git(repository, ["commit", "-m", "chore: initial"]);
-  await git(repository, ["push", "origin", "main"]);
+  const { directory, repository } = await createGitRepository(
+    context,
+    "mr-topic-state-turn-",
+  );
 
   const paths = {
-    repository: realpathSync(repository),
+    repository,
     worktrees: join(directory, "worktrees"),
     state: join(directory, "state"),
   };
 
-  const ciWatches = new CiWatchStore(join(directory, "ci-watch.sqlite"));
+  const publications = new PublicationStore(join(directory, "ci-watch.sqlite"));
   const mergeRequests = new MergeRequestStore(
     join(directory, "merge-request.sqlite"),
   );
   context.after(() => {
     mergeRequests.close();
-    ciWatches.close();
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    });
+    publications.close();
   });
   return {
     paths,
@@ -192,7 +161,7 @@ async function turnFixture(context) {
       },
       model: {
         sandboxImage: "mountain-agent-pi:1.5.0",
-        providerEnvironmentVariables: [],
+        providerEnvironment: {},
       },
       paths,
       limits: {
@@ -202,7 +171,7 @@ async function turnFixture(context) {
         sandboxCpuCount: 1,
       },
     },
-    ciWatches,
+    publications,
     mergeRequests,
   };
 }
@@ -228,16 +197,14 @@ test("a consultation and an implementation receive the state of the topic", asyn
   const fixture = await turnFixture(context);
   // No preview request is stored: the label and the publisher's comment for
   // the head are the whole preview state.
-  reportChecks(fixture.ciWatches);
+  reportChecks(fixture.publications);
 
   const prompts = [];
-  let kind = "consultation";
-  const runner = createProjectRunner({
+  const runner = createTestProjectRunner({
     config: fixture.config,
-    ciWatches: fixture.ciWatches,
+    publications: fixture.publications,
     mergeRequests: fixture.mergeRequests,
     github: liveGithub({ pullRequest: labeledPullRequest() }),
-    classifyRequest: async () => ({ kind }),
     executeSandbox: async () => ({ exitCode: 0, timedOut: false }),
     executeAgent: async (_config, options) => {
       prompts.push(promptOf(options));
@@ -252,7 +219,6 @@ test("a consultation and an implementation receive the state of the topic", asyn
     authorIdentifier,
     instruction: "què ha passat amb la preview?",
   });
-  kind = "implementation";
   await runner({
     updateIdentifier: 1102,
     messageIdentifier: 2102,
@@ -281,17 +247,17 @@ test("a turn continues without the block when the state cannot be read", async (
   const fixture = await turnFixture(context);
   const events = [];
   const turns = [];
-  const runner = createInstructionRunner({
-    repositoryPath: fixture.paths.repository,
-    worktreeRoot: fixture.paths.worktrees,
-    identifiers: fixture.identifiers,
-    classifyRequest: async () => ({ kind: "consultation" }),
+  const runner = createTestProjectRunner({
+    config: fixture.config,
+    github: liveGithub({ pullRequest: labeledPullRequest() }),
+    publications: {
+      topicPullRequestNumber() {
+        throw new TypeError("the state is unreadable");
+      },
+    },
     runModel: async (modelRequest) => {
       turns.push(modelRequest);
       return { text: "Resposta sintètica." };
-    },
-    readTopicState: () => {
-      throw new TypeError("the state is unreadable");
     },
     logger: (event, detail) => events.push({ event, detail }),
   });
@@ -306,51 +272,16 @@ test("a turn continues without the block when the state cannot be read", async (
 
   assert.equal(result.outcome, "answered");
   assert.equal(result.report, "Resposta sintètica.");
-  assert.deepEqual(events, [
-    { event: "topic_state_failed", detail: "TypeError" },
-  ]);
+  assert.deepEqual(
+    events.filter(({ event }) => event === "topic_state_failed"),
+    [{ event: "topic_state_failed", detail: "TypeError" }],
+  );
   assert.equal(turns.length, 1);
   assert.equal(
     turns[0].topicState,
     null,
     "the turn runs without the state block",
   );
-});
-
-test("gives the classifier only a pull request the topic can continue", (context) => {
-  const { ciWatches, mergeRequests } = storeFixture(context);
-  reportChecks(ciWatches, { result: "pull-request-closed" });
-  const openOnly = createTopicPullRequestFinder(ciWatches, {
-    includeEnded: false,
-    mergeRequests,
-  });
-
-  // The state block still describes the change; the classifier does not receive
-  // a closed pull request as the topic's active one.
-  assert.equal(openOnly(sessionKey), null);
-  assert.equal(
-    createTopicPullRequestFinder(ciWatches)(sessionKey),
-    ciWatches.latestPublications()[0].pull_request_number,
-  );
-});
-
-test("gives the classifier no pull request that is already merged", (context) => {
-  const { ciWatches, mergeRequests } = storeFixture(context);
-  reportChecks(ciWatches);
-  mergeRequests.begin({
-    updateIdentifier: 700,
-    sessionKey,
-    authorIdentifier: 42,
-    pullRequestNumber: 239,
-    commitSha: reportedCommit,
-  });
-  mergeRequests.markMerged(700, mergeCommit);
-  const openOnly = createTopicPullRequestFinder(ciWatches, {
-    includeEnded: false,
-    mergeRequests,
-  });
-
-  assert.equal(openOnly(sessionKey), null);
 });
 
 const previewCases = [
@@ -378,13 +309,11 @@ const previewCases = [
 
 for (const [name, pullRequest, expected] of previewCases) {
   test(`live topic state: ${name}`, async (context) => {
-    const { ciWatches, mergeRequests, findTopicPullRequest } =
-      storeFixture(context);
-    reportChecks(ciWatches);
+    const { publications, mergeRequests } = storeFixture(context);
+    reportChecks(publications);
     const read = createLiveTopicStateReader({
-      ciWatches,
+      publications,
       mergeRequests,
-      findTopicPullRequest,
       repositoryName,
       github: liveGithub({ pullRequest }),
       requiredChecks: ["Validate"],
@@ -398,19 +327,17 @@ for (const [name, pullRequest, expected] of previewCases) {
 }
 
 test("live topic state confirms the preview of a head pushed outside the service", async (context) => {
-  const { ciWatches, mergeRequests, findTopicPullRequest } =
-    storeFixture(context);
-  reportChecks(ciWatches);
+  const { publications, mergeRequests } = storeFixture(context);
+  reportChecks(publications);
   // A maintainer pushed a newer head to the labeled pull request: no request of
   // the topic exists, and the publisher's comment for that head is the source.
   const github = liveGithub({
     pullRequest: labeledPullRequest(newerCommit),
-    comments: [publisherComment(reportedCommit), publisherComment(newerCommit)],
+    comments: [reportedComment(reportedCommit), reportedComment(newerCommit)],
   });
   const read = createLiveTopicStateReader({
-    ciWatches,
+    publications,
     mergeRequests,
-    findTopicPullRequest,
     repositoryName,
     github,
     requiredChecks: ["Validate"],
@@ -432,9 +359,8 @@ test("live topic state confirms the preview of a head pushed outside the service
 });
 
 test("live topic state recovers from stale reports and fails closed on a read error", async (context) => {
-  const { ciWatches, mergeRequests, findTopicPullRequest } =
-    storeFixture(context);
-  reportChecks(ciWatches, { result: "repairing" });
+  const { publications, mergeRequests } = storeFixture(context);
+  reportChecks(publications, { result: "repairing" });
   let unavailable = false;
   const events = [];
   const github = {
@@ -453,9 +379,8 @@ test("live topic state recovers from stale reports and fails closed on a read er
     },
   };
   const read = createLiveTopicStateReader({
-    ciWatches,
+    publications,
     mergeRequests,
-    findTopicPullRequest,
     repositoryName,
     github,
     requiredChecks: ["Validate"],
@@ -468,7 +393,8 @@ test("live topic state recovers from stale reports and fails closed on a read er
     buildTopicStateText(state),
     /Current head: ddddddd; required checks: success/u,
   );
-  ciWatches.add({
+  publications.record({
+    authorIdentifier,
     updateIdentifier: 501,
     sessionKey,
     pullRequestNumber: 239,

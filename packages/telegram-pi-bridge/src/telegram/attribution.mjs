@@ -202,6 +202,116 @@ function identityOf(message) {
   };
 }
 
+const mediaFields = [
+  "animation",
+  "audio",
+  "contact",
+  "dice",
+  "document",
+  "game",
+  "invoice",
+  "location",
+  "paid_media",
+  "passport_data",
+  "photo",
+  "poll",
+  "sticker",
+  "story",
+  "successful_payment",
+  "venue",
+  "video",
+  "video_note",
+  "voice",
+];
+
+function hasFileOrMedia(message) {
+  return mediaFields.some((field) => message[field] !== undefined);
+}
+
+function hasBlockquoteEntity(entities) {
+  return entities.some(
+    (entity) =>
+      entity.type === "blockquote" || entity.type === "expandable_blockquote",
+  );
+}
+
+// The identifier of the bot message this plain text message directly replies
+// to, or null when any part of that identity is not proven. The metadata is
+// optional: a message that is not safe here is classified exactly as before.
+function directReplyMessageIdentifier(message, { botIdentifier }, text) {
+  if (!Number.isSafeInteger(botIdentifier)) {
+    return null;
+  }
+  if (
+    message.external_reply !== undefined ||
+    message.quote !== undefined ||
+    message.edit_date !== undefined ||
+    message.via_bot !== undefined ||
+    message.media_group_id !== undefined ||
+    message.caption !== undefined
+  ) {
+    return null;
+  }
+  if (typeof message.text !== "string" || hasFileOrMedia(message)) {
+    return null;
+  }
+  const entities = Array.isArray(message.entities) ? message.entities : [];
+  if (hasBlockquoteEntity(entities)) {
+    return null;
+  }
+  const replied = message.reply_to_message;
+  if (!replied || replied.forum_topic_created !== undefined) {
+    return null;
+  }
+  if (
+    replied.from?.id !== botIdentifier ||
+    replied.chat?.id !== message.chat?.id ||
+    replied.message_thread_id !== message.message_thread_id
+  ) {
+    return null;
+  }
+  const repliedIdentifier = replied.message_id;
+  if (
+    !Number.isSafeInteger(repliedIdentifier) ||
+    repliedIdentifier <= 0 ||
+    message.text.trim() !== text
+  ) {
+    return null;
+  }
+  return repliedIdentifier;
+}
+
+export function classifyCallback(update, { groupIdentifier, botIdentifier }) {
+  const callback = update.callback_query;
+  const message = callback?.message;
+  if (
+    typeof callback?.id !== "string" ||
+    callback.id.length === 0 ||
+    !Number.isSafeInteger(update.update_id) ||
+    !Number.isSafeInteger(callback.from?.id) ||
+    callback.from.is_bot !== false ||
+    String(message?.chat?.id) !== groupIdentifier ||
+    message.from?.id !== botIdentifier ||
+    message.from?.is_bot !== true ||
+    message.is_topic_message !== true ||
+    !Number.isSafeInteger(message.message_thread_id) ||
+    message.message_thread_id <= 0 ||
+    !Number.isSafeInteger(message.message_id) ||
+    message.message_id <= 0 ||
+    typeof callback.data !== "string" ||
+    callback.data.length === 0 ||
+    Buffer.byteLength(callback.data) > 64
+  )
+    return null;
+  return {
+    updateIdentifier: update.update_id,
+    messageIdentifier: message.message_id,
+    sessionKey: `${message.chat.id}:${message.message_thread_id}`,
+    authorIdentifier: callback.from.id,
+    callbackData: callback.data,
+  };
+}
+
 /**
  * Decide whether an update is an instruction for the agent.
  *
@@ -257,11 +367,19 @@ export function classifyInstruction(
     return { decision: "ignore", reason: "empty_instruction" };
   }
 
+  const replyMessageIdentifier = directReplyMessageIdentifier(
+    message,
+    context,
+    text,
+  );
+
   return {
     decision: "instruction",
     ...identity,
     text,
     attachments,
+    exactDirectReply: replyMessageIdentifier !== null && message.text === text,
+    ...(replyMessageIdentifier === null ? {} : { replyMessageIdentifier }),
   };
 }
 

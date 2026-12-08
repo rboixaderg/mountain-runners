@@ -1,79 +1,71 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
-  closeSync,
   existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
   readFileSync,
-  readdirSync,
   realpathSync,
-  rmSync,
   statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import {
+  abortConflictMerge,
   assertWorkBranch,
-  changeDiff,
   commitAll,
+  commitConflictMerge,
   createBranch,
   currentBranch,
   ensureSessionWorktree,
-  findSessionWorktree,
   hasUnpublishedCommit,
-  mergeMainIntoBranch,
+  listChangedPaths,
+  listWorkingTreeChanges,
+  NestedRepositoryError,
   recordPublication,
-  renameLegacyWorktrees,
+  removeIdleSessionWorktree,
+  synchronizeWithMain,
 } from "./worktrees.mjs";
-import { createIdentifierNames } from "./identifiers.mjs";
-
-const identifiers = createIdentifierNames({ salt: "a".repeat(64) });
+import { runGit } from "./trusted-git.mjs";
+import { createNestedRepository } from "./test-support/nested-repository.mjs";
+import { createGitRepository, git } from "./test-support/git-repository.mjs";
 
 const executeFile = promisify(execFile);
 
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
-
 async function repositoryFixture(context) {
-  const directory = mkdtempSync(join(tmpdir(), "mr-agent-repository-"));
-  context.after(() =>
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    }),
+  const { directory, origin, repository } = await createGitRepository(
+    context,
+    "mr-agent-repository-",
   );
-
-  const origin = join(directory, "origin.git");
-  const repository = join(directory, "repository");
   const worktreeRoot = join(directory, "worktrees");
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, repository]);
-  writeFileSync(join(repository, "README.md"), "synthetic\n");
-  await git(repository, ["add", "README.md"]);
-  await git(repository, ["commit", "-m", "chore: initial"]);
-  await git(repository, ["push", "origin", "main"]);
 
   return { directory, origin, repository, worktreeRoot };
 }
+
+test("idle removal preserves changed, branched and detached committed worktrees", async (context) => {
+  const { repository, worktreeRoot } = await repositoryFixture(context);
+  for (const kind of ["changed", "branched", "committed"]) {
+    const worktree = await ensureSessionWorktree({
+      repositoryPath: repository,
+      worktreeRoot,
+      name: `topic-${kind}`,
+    });
+    if (kind === "branched") {
+      await createBranch({ worktree, branch: "feat/idle-preserved" });
+    } else {
+      writeFileSync(join(worktree.path, "pending.txt"), "work\n");
+      if (kind === "committed") {
+        await git(worktree.path, ["add", "pending.txt"]);
+        await git(worktree.path, ["commit", "-m", "feat: pending"]);
+      }
+    }
+    assert.equal(
+      await removeIdleSessionWorktree(worktree, { repositoryPath: repository }),
+      false,
+    );
+    assert.equal(existsSync(worktree.path), true);
+  }
+});
 
 test("reports conflicted paths and aborts without changing the topic commit", async (context) => {
   const { origin, repository, worktreeRoot } = await repositoryFixture(context);
@@ -83,7 +75,13 @@ test("reports conflicted paths and aborts without changing the topic commit", as
     name: "topic-0123456789abcdef",
   });
   await createBranch({ worktree, branch: "feat/agent-synthetic" });
-  assert.deepEqual(await mergeMainIntoBranch({ worktree }), { merged: false });
+  const initialMain = await git(repository, ["rev-parse", "main"]);
+  const synchronize = () =>
+    synchronizeWithMain({ worktree, pendingWorkMessage: "chore: keep work" });
+  assert.deepEqual(await synchronize(), {
+    merged: false,
+    mainHead: initialMain,
+  });
   writeFileSync(join(worktree.path, "README.md"), "topic change\n");
   const topicHead = await commitAll({
     worktree,
@@ -94,9 +92,10 @@ test("reports conflicted paths and aborts without changing the topic commit", as
   await git(repository, ["commit", "-m", "chore: advance main"]);
   await git(origin, ["fetch", repository, "+refs/heads/main:refs/heads/main"]);
 
-  assert.deepEqual(await mergeMainIntoBranch({ worktree }), {
+  assert.deepEqual(await synchronize(), {
     conflict: true,
     paths: ["README.md"],
+    mainHead: await git(repository, ["rev-parse", "main"]),
   });
   assert.equal(await git(worktree.path, ["rev-parse", "HEAD"]), topicHead);
   assert.equal(
@@ -106,6 +105,96 @@ test("reports conflicted paths and aborts without changing the topic commit", as
   await assert.rejects(
     git(worktree.path, ["rev-parse", "--verify", "MERGE_HEAD"]),
   );
+});
+
+async function topicBranchWorktree(context) {
+  const fixture = await repositoryFixture(context);
+  const worktree = await ensureSessionWorktree({
+    repositoryPath: fixture.repository,
+    worktreeRoot: fixture.worktreeRoot,
+    name: "topic-0123456789abcdef",
+  });
+  await createBranch({ worktree, branch: "feat/agent-synthetic" });
+  return {
+    ...fixture,
+    worktree,
+    head: await git(worktree.path, ["rev-parse", "HEAD"]),
+    marker: join(fixture.directory, "filter-ran"),
+  };
+}
+
+test("refuses to commit a nested repository and never enters it", async (context) => {
+  const { worktree, head, marker } = await topicBranchWorktree(context);
+  writeFileSync(join(worktree.path, "change.txt"), "change\n");
+  await createNestedRepository(worktree.path, marker);
+
+  await assert.rejects(
+    commitAll({ worktree, message: "feat(agent): change" }),
+    NestedRepositoryError,
+  );
+  assert.equal(await git(worktree.path, ["rev-parse", "HEAD"]), head);
+  assert.equal(await git(worktree.path, ["ls-files", "--stage", "nested"]), "");
+  assert.deepEqual((await listChangedPaths(worktree)).sort(), [
+    "change.txt",
+    "nested/",
+  ]);
+  assert.equal(existsSync(marker), false);
+
+  // The fixture is armed: a status enters a nested repository the index records.
+  await runGit(worktree, ["add", "--all"]);
+  await runGit(worktree, ["status", "--porcelain"]);
+  assert.equal(existsSync(marker), true);
+});
+
+test("never enters a nested repository that an earlier commit recorded", async (context) => {
+  const { worktree, marker } = await topicBranchWorktree(context);
+  await createNestedRepository(worktree.path, marker);
+  await runGit(worktree, ["add", "--all"]);
+  await runGit(worktree, [
+    "-c",
+    "user.name=Synthetic",
+    "-c",
+    "user.email=synthetic@example.test",
+    "commit",
+    "--quiet",
+    "-m",
+    "test: record a gitlink",
+  ]);
+
+  assert.deepEqual(await listChangedPaths(worktree), []);
+  assert.deepEqual(await listWorkingTreeChanges(worktree), {
+    modified: [],
+    untracked: [],
+  });
+  await assert.rejects(
+    commitAll({ worktree, message: "feat(agent): change" }),
+    NestedRepositoryError,
+  );
+  assert.equal(existsSync(marker), false);
+
+  await runGit(worktree, ["status", "--porcelain"]);
+  assert.equal(existsSync(marker), true);
+});
+
+test("refuses a nested repository when completing a merge and keeps the merge abortable", async (context) => {
+  const { repository, worktree, head, marker } =
+    await topicBranchWorktree(context);
+  writeFileSync(join(repository, "main.txt"), "main\n");
+  await git(repository, ["add", "main.txt"]);
+  await git(repository, ["commit", "-m", "chore: advance main"]);
+  await git(repository, ["push", "origin", "main"]);
+  await git(worktree.path, ["fetch", "origin"]);
+  await git(worktree.path, ["merge", "--no-ff", "--no-commit", "origin/main"]);
+  await createNestedRepository(worktree.path, marker);
+
+  await assert.rejects(
+    commitConflictMerge({ worktree }),
+    NestedRepositoryError,
+  );
+  assert.equal(await git(worktree.path, ["ls-files", "--stage", "nested"]), "");
+  assert.equal(existsSync(marker), false);
+  await abortConflictMerge(worktree);
+  assert.equal(await git(worktree.path, ["rev-parse", "HEAD"]), head);
 });
 
 test("creates a detached session worktree from the latest origin/main", async (context) => {
@@ -264,441 +353,6 @@ test("keeps the executable mode recorded in the index under a restrictive umask"
   );
 });
 
-test("clips a diff larger than the limit instead of dropping it", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic-0123456789abcdef",
-  });
-  await createBranch({ worktree, branch: "fix/large-diff" });
-  writeFileSync(
-    join(worktree.path, "large.txt"),
-    "synthetic line\n".repeat(500),
-  );
-  await commitAll({ worktree, message: "feat: add a large file" });
-
-  const diff = await changeDiff({ worktree, maximumBytes: 1000 });
-
-  assert.equal(diff.length, 1000);
-  assert.match(diff, /^diff --git a\/large\.txt/u);
-  assert.match(await changeDiff({ worktree }), /synthetic line\n$/u);
-});
-
-test("renames a pre-migration worktree and its archive without losing work", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  const legacyWorktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  await createBranch({
-    worktree: legacyWorktree,
-    branch: "feat/phase-8-t8.6-legacy",
-  });
-  writeFileSync(join(legacyWorktree.path, "pending.txt"), "preserved\n");
-  await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_8-before-1001",
-  });
-
-  const renamed = await renameLegacyWorktrees({
-    repositoryPath: repository,
-    worktreeRoot,
-    identifiers,
-  });
-
-  const worktreeName = identifiers.worktreeName("-1001234567890:7");
-  const archiveName = identifiers.archiveName(
-    identifiers.worktreeName("-1001234567890:8"),
-    1001,
-  );
-  assert.deepEqual(
-    renamed.map((entry) => entry.to).sort(),
-    [worktreeName, archiveName].sort(),
-  );
-  for (const entry of renamed) {
-    assert.equal(entry.to.includes("1001234567890"), false);
-    assert.equal(entry.to.includes("1001"), false);
-  }
-  const migrated = await findSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: worktreeName,
-  });
-  assert.equal(await currentBranch(migrated), "feat/phase-8-t8.6-legacy");
-  assert.equal(
-    readFileSync(join(migrated.path, "pending.txt"), "utf8"),
-    "preserved\n",
-  );
-  // The mounted marker and the administrative directory are opaque too: the
-  // sandbox can read both.
-  assert.equal(
-    readFileSync(join(migrated.path, ".git"), "utf8"),
-    `gitdir: ${migrated.gitDirectory}\n`,
-  );
-  assert.equal(basename(migrated.gitDirectory), worktreeName);
-  for (const entry of readdirSync(join(repository, ".git", "worktrees"))) {
-    assert.equal(entry.includes("1001234567890"), false, entry);
-    assert.equal(entry.startsWith("topic_n"), false, entry);
-  }
-  assert.equal(
-    await git(migrated.path, [
-      "status",
-      "--porcelain",
-      "--untracked-files=all",
-    ]),
-    "?? pending.txt",
-  );
-  assert.equal(existsSync(join(worktreeRoot, "topic_n1001234567890_7")), false);
-  assert.equal(
-    existsSync(join(worktreeRoot, "topic_n1001234567890_8-before-1001")),
-    false,
-  );
-  assert.equal(
-    existsSync(join(worktreeRoot, archiveName)),
-    true,
-    "the archive keeps its worktree",
-  );
-  assert.deepEqual(
-    await renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-    }),
-    [],
-    "a second start migrates nothing",
-  );
-});
-
-test("finishes a migration interrupted before the marker was rewritten", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  await renameLegacyWorktrees({
-    repositoryPath: repository,
-    worktreeRoot,
-    identifiers,
-  });
-  const worktreeName = identifiers.worktreeName("-1001234567890:7");
-  const migrated = await findSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: worktreeName,
-  });
-  // The administrative directory is renamed, the marker still names the old
-  // one: Git refuses every command until the next start repairs it.
-  writeFileSync(
-    join(migrated.path, ".git"),
-    `gitdir: ${join(repository, ".git", "worktrees", "topic_n1001234567890_7")}\n`,
-  );
-  const markerPath = join(migrated.path, ".git");
-  const pendingMarker = readFileSync(markerPath, "utf8");
-  const markerDescriptor = openSync(markerPath, "r");
-  context.after(() => closeSync(markerDescriptor));
-  const pendingInode = statSync(markerPath).ino;
-  // A previous start died before the rename and left its temporary file with
-  // the exact marker it was about to write.
-  writeFileSync(
-    join(migrated.path, ".git.agent-marker-tmp"),
-    `gitdir: ${migrated.gitDirectory}\n`,
-  );
-
-  const renamed = await renameLegacyWorktrees({
-    repositoryPath: repository,
-    worktreeRoot,
-    identifiers,
-  });
-
-  assert.deepEqual(renamed, [{ from: worktreeName, to: worktreeName }]);
-  assert.equal(
-    readFileSync(join(migrated.path, ".git"), "utf8"),
-    `gitdir: ${migrated.gitDirectory}\n`,
-  );
-  // The repair replaces the marker with an atomic rename: the new entry has a
-  // different inode and the old one keeps the pending bytes.
-  assert.notEqual(
-    statSync(markerPath).ino,
-    pendingInode,
-    "the marker is replaced, not written in place",
-  );
-  assert.equal(
-    readFileSync(markerDescriptor, "utf8"),
-    pendingMarker,
-    "the replaced inode keeps its bytes",
-  );
-  assert.equal((statSync(markerPath).mode & 0o777).toString(8), "644");
-  assert.equal(existsSync(join(migrated.path, ".git.agent-marker-tmp")), false);
-  assert.equal(await currentBranch(migrated), null);
-  assert.equal(await git(migrated.path, ["status", "--porcelain"]), "");
-});
-
-test("keeps the files of the task and replaces only its own marker temporary", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  const worktreeName = identifiers.worktreeName("-1001234567890:7");
-  const targetGitDirectory = join(dirname(worktree.gitDirectory), worktreeName);
-  writeFileSync(join(worktree.path, ".git-agent-notes.md"), "pending notes\n");
-  writeFileSync(
-    join(worktree.path, ".git.agent-marker-tmp"),
-    `gitdir: ${targetGitDirectory}\n`,
-  );
-
-  const renamed = await renameLegacyWorktrees({
-    repositoryPath: repository,
-    worktreeRoot,
-    identifiers,
-  });
-
-  const migrated = await findSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: worktreeName,
-  });
-  assert.deepEqual(renamed, [
-    { from: "topic_n1001234567890_7", to: worktreeName },
-  ]);
-  assert.equal(
-    readFileSync(join(migrated.path, ".git-agent-notes.md"), "utf8"),
-    "pending notes\n",
-  );
-  assert.equal(existsSync(join(migrated.path, ".git.agent-marker-tmp")), false);
-  assert.equal(
-    readFileSync(join(migrated.path, ".git"), "utf8"),
-    `gitdir: ${migrated.gitDirectory}\n`,
-  );
-});
-
-test("refuses a foreign marker temporary and touches nothing", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  writeFileSync(join(worktree.path, ".git-agent-notes.md"), "pending notes\n");
-  writeFileSync(join(worktree.path, ".git.agent-marker-tmp"), "user data\n");
-  const events = [];
-
-  await assert.rejects(
-    renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-      logger: (event, detail) => events.push([event, detail]),
-    }),
-    { message: /not a leftover/u },
-  );
-
-  assert.deepEqual(events, [
-    ["worktree_marker_untrusted", identifiers.worktreeName("-1001234567890:7")],
-  ]);
-  assert.equal(
-    existsSync(join(worktreeRoot, "topic_n1001234567890_7")),
-    true,
-    "the worktree is not moved",
-  );
-  assert.equal(
-    readFileSync(join(worktree.path, ".git.agent-marker-tmp"), "utf8"),
-    "user data\n",
-  );
-  assert.equal(
-    readFileSync(join(worktree.path, ".git-agent-notes.md"), "utf8"),
-    "pending notes\n",
-  );
-  assert.equal(
-    readFileSync(join(worktree.path, ".git"), "utf8"),
-    `gitdir: ${worktree.gitDirectory}\n`,
-    "the marker is untouched",
-  );
-});
-
-test("skips a legacy directory Git does not register", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  mkdirSync(join(worktreeRoot, "topic_n1001234567890_9"), { recursive: true });
-  const events = [];
-
-  const renamed = await renameLegacyWorktrees({
-    repositoryPath: repository,
-    worktreeRoot,
-    identifiers,
-    logger: (event, detail) => events.push([event, detail]),
-  });
-
-  assert.deepEqual(renamed, []);
-  assert.deepEqual(events, [
-    ["worktree_migration_unregistered", "topic_n1001234567890_9"],
-  ]);
-  assert.equal(existsSync(join(worktreeRoot, "topic_n1001234567890_9")), true);
-});
-
-test("fails the migration instead of overwriting an existing opaque worktree", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  mkdirSync(join(worktreeRoot, identifiers.worktreeName("-1001234567890:7")), {
-    recursive: true,
-  });
-
-  await assert.rejects(
-    renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-    }),
-    Error,
-  );
-  assert.equal(
-    existsSync(join(worktreeRoot, "topic_n1001234567890_7")),
-    true,
-    "the legacy worktree is still there",
-  );
-});
-
-/** A private file outside every worktree, as the sandbox would aim at state. */
-function witnessFixture(context, directory) {
-  const witness = join(directory, "private-state.sqlite");
-  writeFileSync(witness, "private\n");
-  return witness;
-}
-
-test("refuses an opaque worktree whose Git marker is a symbolic link", async (context) => {
-  const { directory, repository, worktreeRoot } =
-    await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic-0123456789abcdef",
-  });
-  const witness = witnessFixture(context, directory);
-  rmSync(join(worktree.path, ".git"));
-  symlinkSync(witness, join(worktree.path, ".git"));
-  const events = [];
-
-  await assert.rejects(
-    renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-      logger: (event, detail) => events.push([event, detail]),
-    }),
-    { message: /not a regular file/u },
-  );
-
-  assert.deepEqual(events, [
-    ["worktree_marker_untrusted", "topic-0123456789abcdef"],
-  ]);
-  assert.equal(readFileSync(witness, "utf8"), "private\n");
-  assert.equal(lstatSync(join(worktree.path, ".git")).isSymbolicLink(), true);
-});
-
-test("refuses a legacy worktree whose Git marker is a symbolic link", async (context) => {
-  const { directory, repository, worktreeRoot } =
-    await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  const witness = witnessFixture(context, directory);
-  rmSync(join(worktree.path, ".git"));
-  symlinkSync(witness, join(worktree.path, ".git"));
-  const events = [];
-
-  await assert.rejects(
-    renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-      logger: (event, detail) => events.push([event, detail]),
-    }),
-    { message: /not a regular file/u },
-  );
-
-  assert.deepEqual(events, [
-    ["worktree_marker_untrusted", identifiers.worktreeName("-1001234567890:7")],
-  ]);
-  assert.equal(readFileSync(witness, "utf8"), "private\n");
-  assert.equal(
-    existsSync(join(worktreeRoot, "topic_n1001234567890_7")),
-    true,
-    "the legacy worktree is not moved",
-  );
-  assert.deepEqual(readdirSync(join(repository, ".git", "worktrees")), [
-    "topic_n1001234567890_7",
-  ]);
-});
-
-test("refuses an administrative gitdir file that is a symbolic link", async (context) => {
-  const { directory, repository, worktreeRoot } =
-    await repositoryFixture(context);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic-0123456789abcdef",
-  });
-  const witness = witnessFixture(context, directory);
-  const gitdirPath = join(worktree.gitDirectory, "gitdir");
-  rmSync(gitdirPath);
-  symlinkSync(witness, gitdirPath);
-  const events = [];
-
-  await assert.rejects(
-    renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-      logger: (event, detail) => events.push([event, detail]),
-    }),
-    { message: /not a regular file/u },
-  );
-
-  assert.deepEqual(events, [
-    ["worktree_marker_untrusted", "topic-0123456789abcdef"],
-  ]);
-  assert.equal(readFileSync(witness, "utf8"), "private\n");
-  assert.equal(existsSync(worktree.path), true);
-});
-
-test("refuses a new task whose archive directory already exists", async (context) => {
-  const { repository, worktreeRoot } = await repositoryFixture(context);
-  const name = "topic-0123456789abcdef";
-  await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name,
-  });
-  const archive = join(realpathSync(worktreeRoot), `${name}-before-0000000a`);
-  mkdirSync(archive);
-
-  await assert.rejects(
-    ensureSessionWorktree({
-      repositoryPath: repository,
-      worktreeRoot,
-      name,
-      newTaskSuffix: "0000000a",
-    }),
-    { message: /already exists/u },
-  );
-
-  assert.equal(
-    existsSync(join(realpathSync(worktreeRoot), name)),
-    true,
-    "the active worktree is not moved",
-  );
-});
-
 test("records the published commit through an atomic rename", async (context) => {
   const { repository, worktreeRoot } = await repositoryFixture(context);
   const worktree = await ensureSessionWorktree({
@@ -716,40 +370,3 @@ test("records the published commit through an atomic rename", async (context) =>
   assert.equal(existsSync(`${publicationPath}.tmp`), false);
   assert.equal((statSync(publicationPath).mode & 0o777).toString(8), "600");
 });
-
-for (const [label, leftover] of [
-  ["an empty", ""],
-  ["a partial", "gitdir: "],
-]) {
-  test(`removes ${label} marker temporary left by a crash`, async (context) => {
-    const { repository, worktreeRoot } = await repositoryFixture(context);
-    const worktree = await ensureSessionWorktree({
-      repositoryPath: repository,
-      worktreeRoot,
-      name: "topic_n1001234567890_7",
-    });
-    writeFileSync(join(worktree.path, ".git.agent-marker-tmp"), leftover);
-
-    const renamed = await renameLegacyWorktrees({
-      repositoryPath: repository,
-      worktreeRoot,
-      identifiers,
-    });
-    const migrated = await findSessionWorktree({
-      repositoryPath: repository,
-      worktreeRoot,
-      name: identifiers.worktreeName("-1001234567890:7"),
-    });
-
-    assert.equal(renamed.length, 1);
-    assert.equal(
-      existsSync(join(worktree.path, ".git.agent-marker-tmp")),
-      false,
-    );
-    assert.equal(
-      readFileSync(join(migrated.path, ".git"), "utf8"),
-      `gitdir: ${migrated.gitDirectory}\n`,
-    );
-    assert.equal(await currentBranch(migrated), null);
-  });
-}

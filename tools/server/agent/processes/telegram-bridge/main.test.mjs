@@ -2,16 +2,9 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
   existsSync,
-  linkSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
   rmSync,
-  statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,64 +12,52 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { AdmissionQueue } from "telegram-pi-bridge/sessions";
-import { reconcileResolutions } from "../../policy/development.mjs";
 import {
-  listUncertainCases,
-  resolveUncertainCase,
-} from "../../commands/reconcile/uncertain-cases.mjs";
-import { CiWatchStore } from "../../repository/ci-watch-store.mjs";
+  mergeCallbackActions,
+  bridgeMessages,
+  mergeCallbackAnswers,
+  mergeKeyboards,
+  mergeReports,
+  reconcileResolutions,
+} from "../../policy/development.mjs";
+import { resolveUncertainCase } from "../../commands/reconcile/uncertain-cases.mjs";
+import { mergeRequestState } from "../../repository/test-support/merge-request-state.mjs";
+import { PublicationStore } from "../../repository/publication-store.mjs";
 import { MergeRequestStore } from "../../repository/merge-request-store.mjs";
-import { PreviewRequestStore } from "../../repository/preview-request-store.mjs";
-import { seedLegacyPreviewRequest } from "../../repository/test-support/preview-requests.mjs";
+import { stateDatabasePath } from "../../repository/state-database.mjs";
+import { createLegacyDatabase } from "../../repository/test-support/legacy-databases.mjs";
+import { TopicJobStore } from "../../repository/topic-job-store.mjs";
 import { openIdentifierNames } from "../../repository/identifiers.mjs";
-import { ensureSessionWorktree } from "../../repository/worktrees.mjs";
 import {
-  retentionIntervalMilliseconds,
+  createBranch,
+  ensureSessionWorktree,
+  recordPublication,
+} from "../../repository/worktrees.mjs";
+import {
   runBridgeWithCiWatcher,
   scheduleRetention,
   startService,
   stopService,
 } from "./main.mjs";
+import {
+  mergedPullRequest,
+  mergeGithub,
+  openPullRequest,
+  publisherComment,
+} from "../../workflow/test-support/github.mjs";
 
 const executeFile = promisify(execFile);
+const mergedTarget = {
+  pullRequestNumber: 200,
+  mergeCommit: "b".repeat(40),
+  pullRequestUrl: "https://github.com/rboixaderg/mountain-runners/pull/200",
+};
 
-/** A clone with an initial commit, plus the legacy worktree of one topic. */
-async function repositoryWithLegacyWorktree(environment) {
-  const repository = environment.MOUNTAIN_AGENT_REPOSITORY_PATH;
-  const worktreeRoot = environment.MOUNTAIN_AGENT_WORKTREE_PATH;
-  const origin = `${repository}-origin.git`;
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, repository]);
-  writeFileSync(join(repository, "README.md"), "synthetic\n");
-  await executeFile("git", [
-    "-C",
-    repository,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    "add",
-    "README.md",
-  ]);
-  await executeFile("git", [
-    "-C",
-    repository,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    "commit",
-    "-m",
-    "chore: initial",
-  ]);
-  await executeFile("git", ["-C", repository, "push", "origin", "main"]);
-  const worktree = await ensureSessionWorktree({
-    repositoryPath: repository,
-    worktreeRoot,
-    name: "topic_n1001234567890_7",
-  });
-  writeFileSync(join(worktree.path, "pending.txt"), "preserved\n");
-  return worktree;
+/** A stand-in for the Pi command that only answers `--version`. */
+function fakePi(directory, version) {
+  const command = join(directory, "pi");
+  writeFileSync(command, `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
+  return command;
 }
 
 function environmentFor(context) {
@@ -99,6 +80,7 @@ function environmentFor(context) {
       MOUNTAIN_AGENT_GITHUB_TOKEN: "github-token",
       MOUNTAIN_AGENT_REQUIRED_CHECKS: "Validate",
       MOUNTAIN_AGENT_SANDBOX_IMAGE: "mountain-agent-pi:1.5.0",
+      MOUNTAIN_AGENT_PI_COMMAND: fakePi(directory, "1.2.3"),
       MOUNTAIN_AGENT_REPOSITORY_PATH: join(directory, "repository"),
       MOUNTAIN_AGENT_WORKTREE_PATH: join(directory, "worktrees"),
       MOUNTAIN_AGENT_SESSION_PATH: join(directory, "sessions"),
@@ -137,6 +119,7 @@ test("stops the CI watcher even when the bridge fails without an abort", async (
     runBridgeWithCiWatcher({
       bridge,
       ciWorker,
+      previewWorker: { async run() {} },
       signal: controller.signal,
       abort: () => controller.abort(),
       logger: () => {},
@@ -163,6 +146,7 @@ test("keeps the bridge running when the watcher fails", async () => {
   await runBridgeWithCiWatcher({
     bridge,
     ciWorker,
+    previewWorker: { async run() {} },
     signal: controller.signal,
     abort: () => controller.abort(),
     logger: (event) => events.push(event),
@@ -181,7 +165,55 @@ test("starts the bridge with the configured bot and an empty queue", async (cont
 
   assert.equal(service.config.telegram.groupIdentifier, "-1001234567890");
   assert.deepEqual(service.config.github.requiredChecks, ["Validate"]);
-  assert.deepEqual(service.ciWatches.pending(), []);
+  assert.deepEqual(service.publications.pendingCiWatches(), []);
+  service.closeStateStores();
+});
+
+for (const [name, preparePi, event, detail] of [
+  ["records the installed Pi version", () => {}, "pi_version", /^1\.2\.3$/u],
+  [
+    "starts even when the Pi version cannot be read",
+    (environment) => {
+      environment.MOUNTAIN_AGENT_PI_COMMAND += "-missing";
+    },
+    "pi_version_unreadable",
+    /ENOENT/u,
+  ],
+]) {
+  test(name, async (context) => {
+    const { environment } = environmentFor(context);
+    preparePi(environment);
+    const logged = [];
+    const service = await startService({
+      environment,
+      logger: (...entry) => logged.push(entry),
+      telegram: telegramStub(),
+      github: {},
+    });
+    service.closeStateStores();
+
+    const entry = logged.find(([loggedEvent]) => loggedEvent === event);
+    assert.match(entry?.[1] ?? "", detail);
+  });
+}
+
+test("removes the service credentials from the environment after startup", async (context) => {
+  const { environment } = environmentFor(context);
+  const tokenNames = Object.keys(environment).filter((name) =>
+    name.endsWith("_TOKEN"),
+  );
+  assert.notEqual(tokenNames.length, 0);
+  const service = await startService({
+    environment,
+    telegram: telegramStub(),
+    github: {},
+    runner: async () => ({ outcome: "answered", report: "ok" }),
+  });
+
+  for (const name of tokenNames) {
+    assert.equal(environment[name], undefined, name);
+  }
+  assert.ok(service.config.github.token);
   service.closeStateStores();
 });
 
@@ -190,7 +222,7 @@ test("closes the state stores when the bot identity cannot be read", async (cont
 
   await assert.rejects(
     startService({
-      environment,
+      environment: { ...environment },
       telegram: {
         async getMe() {
           throw new Error("telegram is unreachable");
@@ -305,10 +337,6 @@ test("removes its abort listener when stopped manually", () => {
   assert.equal(listeners.size, 0);
 });
 
-test("measures the periodic retention in hours", () => {
-  assert.equal(retentionIntervalMilliseconds, 6 * 60 * 60 * 1000);
-});
-
 test("refuses a bot token that belongs to another username", async (context) => {
   const { environment } = environmentFor(context);
 
@@ -323,59 +351,120 @@ test("refuses a bot token that belongs to another username", async (context) => 
   );
 });
 
-test("keeps an interrupted CI notice uncertain and still starts", async (context) => {
-  const { environment, statePath } = environmentFor(context);
+/** CI watches in notice states an earlier version wrote, in its own database. */
+function addLegacyCiRows(statePath) {
   mkdirSync(statePath, { recursive: true });
-  const ciWatches = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  ciWatches.add({
-    updateIdentifier: 10,
-    sessionKey: "-1001234567890:7",
-    authorIdentifier: 555,
-    pullRequestNumber: 200,
-    commitSha: "a".repeat(40),
+  const watch = {
+    session_key: "-1001234567890:7",
+    pull_request_number: 200,
+    created_at: "2026-11-20T10:00:00.000Z",
+    updated_at: "2026-11-20T10:00:00.000Z",
+  };
+  createLegacyDatabase(statePath, "ci-watch.sqlite", {
+    ci_watches: [
+      {
+        ...watch,
+        update_identifier: 8,
+        commit_sha: "d".repeat(40),
+        state: "sending",
+        result: "failure",
+      },
+      {
+        ...watch,
+        update_identifier: 9,
+        commit_sha: "e".repeat(40),
+        state: "uncertain",
+        result: "repairing",
+      },
+    ],
   });
-  assert.equal(ciWatches.beginSend(10, "success"), true);
-  ciWatches.close();
+}
 
-  const events = [];
+test("migrates the CI rows of an earlier version at startup and never resends them", async (context) => {
+  const { environment, statePath } = environmentFor(context);
+  addLegacyCiRows(statePath);
+  const logged = [];
+
   const service = await startService({
     environment,
+    logger: (...entry) => logged.push(entry),
     telegram: telegramStub(),
     github: {},
     runner: async () => ({}),
-    logger: (event, detail) => events.push({ event, detail }),
+  });
+  context.after(() => service.closeStateStores());
+  // An empty GitHub client and no `sendMessage`: nothing is read or sent.
+  await service.ciWorker.runOnce();
+
+  assert.deepEqual(logged, [["state_migrated", "ci-watch.sqlite"]]);
+  assert.equal(existsSync(join(statePath, "ci-watch.sqlite")), false);
+  assert.equal(service.publications.ciState(8), "superseded");
+  assert.equal(service.publications.ciState(9), "superseded");
+  assert.deepEqual(service.queue.traceEntries(), []);
+});
+
+test("refuses to start when the state migration fails", async (context) => {
+  const { environment, statePath } = environmentFor(context);
+  mkdirSync(statePath, { recursive: true });
+  writeFileSync(join(statePath, "topic-jobs.sqlite"), "broken".repeat(100));
+
+  await assert.rejects(
+    startService({
+      environment,
+      telegram: telegramStub(),
+      github: {},
+      runner: async () => ({}),
+    }),
+    { message: /state migration failed/u },
+  );
+  assert.equal(existsSync(join(statePath, "agent.sqlite")), false);
+});
+
+test("merges a delivered preview migrated from the separate databases", async (context) => {
+  const { merges } = await runMergeCommand(context, {
+    seed(statePath) {
+      mkdirSync(statePath, { recursive: true });
+      const publication = {
+        update_identifier: 10,
+        session_key: "-1001234567890:7",
+        pull_request_number: 200,
+        commit_sha: "a".repeat(40),
+        created_at: "2026-11-20T10:00:00.000Z",
+        updated_at: "2026-11-20T10:00:00.000Z",
+      };
+      createLegacyDatabase(statePath, "ci-watch.sqlite", {
+        ci_watches: [{ ...publication, state: "sent", result: "success" }],
+      });
+      createLegacyDatabase(statePath, "preview-request.sqlite", {
+        preview_requests: [
+          {
+            ...publication,
+            author_identifier: 42,
+            state: "confirmed",
+            confirmed_origin: "https://pr-200.preview.mountainrunners.cat",
+            notice_message_identifier: 51,
+          },
+        ],
+      });
+    },
   });
 
-  assert.ok(
-    events.some(
-      ({ event, detail }) =>
-        event === "ci_notification_uncertain" && detail === "1",
-    ),
-  );
-  assert.deepEqual(service.ciWatches.pending(), []);
-  assert.equal(service.ciWatches.state(10), "uncertain");
-  const trace = service.queue
-    .traceEntries()
-    .find((entry) => entry.action === "ci_notification_uncertain");
-  assert.equal(trace.update_identifier, 10);
-  assert.equal(trace.session_key, "-1001234567890:7");
-  assert.equal(trace.detail, `#200 ${"a".repeat(7)}`);
-  service.ciWatches.close();
-  service.queue.close();
+  assert.equal(merges.length, 1);
 });
 
 test("notifies CI only when the configured required checks are green", async (context) => {
   const { environment, statePath } = environmentFor(context);
   mkdirSync(statePath, { recursive: true });
   const commit = "a".repeat(40);
-  const ciWatches = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  ciWatches.add({
+  const seeded = new PublicationStore(stateDatabasePath(statePath));
+  seeded.record({
     updateIdentifier: 10,
     sessionKey: "-1001234567890:7",
+    authorIdentifier: 42,
     pullRequestNumber: 200,
     commitSha: commit,
   });
-  ciWatches.close();
+  seeded.close();
 
   const gitleaks = {
     name: "Gitleaks",
@@ -418,24 +507,94 @@ test("notifies CI only when the configured required checks are green", async (co
     runner: async () => ({}),
   });
   context.after(() => {
-    service.ciWatches.close();
+    service.publications.close();
     service.queue.close();
   });
 
   await service.ciWorker.runOnce();
   assert.deepEqual(sent, []);
-  assert.equal(service.ciWatches.state(10), "pending");
+  assert.equal(service.publications.ciState(10), "pending");
 
   checkRuns = [gitleaks, validate];
   await service.ciWorker.runOnce();
   assert.deepEqual(sent, [], "the green result is not sent twice");
-  assert.equal(service.ciWatches.state(10), "sent");
+  assert.equal(service.publications.ciState(10), "sent");
+});
+
+test("keeps a moved head unreported while the topic has unsettled work", async (context) => {
+  const { environment, statePath } = environmentFor(context);
+  mkdirSync(statePath, { recursive: true });
+  const sessionKey = "-1001234567890:7";
+  const publication = { sessionKey, pullRequestNumber: 200 };
+  const commitSha = "a".repeat(40);
+  const seeded = new PublicationStore(stateDatabasePath(statePath));
+  seeded.record({
+    ...publication,
+    updateIdentifier: 10,
+    authorIdentifier: 42,
+    commitSha,
+    mergeSynchronization: true,
+  });
+  seeded.close();
+  const sent = [];
+  const service = await startService({
+    environment,
+    telegram: {
+      ...telegramStub(),
+      async sendMessage(message) {
+        sent.push(message.text);
+      },
+    },
+    github: {
+      async getCommitCheckRuns() {
+        return [
+          { name: "Validate", status: "completed", conclusion: "success" },
+        ];
+      },
+      async getCommitStatuses() {
+        return [];
+      },
+      async listIssueComments() {
+        return [];
+      },
+      async getPullRequest() {
+        return { state: "open", headSha: "b".repeat(40) };
+      },
+    },
+    runner: async () => ({}),
+  });
+  context.after(() => service.closeStateStores());
+  const runWorkers = async () => {
+    await service.ciWorker.runOnce();
+    await service.previewWorker.runOnce();
+  };
+  service.queue.admit({
+    updateIdentifier: 11,
+    messageIdentifier: 1011,
+    sessionKey,
+    authorIdentifier: 42,
+    instruction: "canvi nou",
+  });
+
+  await runWorkers();
+  service.queue.next();
+  service.queue.markUncertain(11, "uncertain");
+  await runWorkers();
+  assert.deepEqual(sent, []);
+
+  service.queue.resolveUncertain({
+    updateIdentifier: 11,
+    outcome: "reconciled",
+    trace: { action: "uncertain_reconciled" },
+  });
+  await runWorkers();
+  assert.equal(sent.length, 2);
 });
 
 test("refuses to start with an interrupted instruction of unknown result", async (context) => {
   const { environment, statePath } = environmentFor(context);
   mkdirSync(statePath, { recursive: true });
-  const queue = new AdmissionQueue(join(statePath, "admission.sqlite"), {
+  const queue = new AdmissionQueue(stateDatabasePath(statePath), {
     maxPending: 10,
   });
   queue.admit({
@@ -451,7 +610,7 @@ test("refuses to start with an interrupted instruction of unknown result", async
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await assert.rejects(
       startService({
-        environment,
+        environment: { ...environment },
         telegram: telegramStub(),
         github: {},
         runner: async () => ({}),
@@ -461,326 +620,10 @@ test("refuses to start with an interrupted instruction of unknown result", async
   }
 });
 
-function repairFixture(environment, statePath) {
-  mkdirSync(statePath, { recursive: true });
-  const ciWatches = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  const repair = ciWatches.requestRepair({
-    updateIdentifier: 10,
-    sessionKey: "-1001234567890:7",
-    pullRequestNumber: 200,
-    failureFingerprint: JSON.stringify(["Validate"]),
-    failedChecks: ["Validate"],
-    evidence: [{ name: "Validate", detail: "synthetic failure" }],
-    commitSha: "a".repeat(40),
-    maximumAttempts: 2,
-  });
-  ciWatches.queueRepair(repair.sequence);
-  return { ciWatches, repair };
-}
-
-test("refuses to start with an interrupted CI repair of unknown result", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  const { ciWatches } = repairFixture(environment, statePath);
-  ciWatches.claimNextRepair();
-  ciWatches.close();
-
-  await assert.rejects(
-    startService({
-      environment,
-      telegram: telegramStub(),
-      github: {},
-      runner: async () => ({}),
-    }),
-    { message: /CI repair\(s\) have an unknown external result/u },
-  );
-  // The uncertainty survives later restarts until a person reconciles it.
-  await assert.rejects(
-    startService({
-      environment,
-      telegram: telegramStub(),
-      github: {},
-      runner: async () => ({}),
-    }),
-    { message: /unknown external result/u },
-  );
-
-  const queue = new AdmissionQueue(join(statePath, "admission.sqlite"), {
-    maxPending: 10,
-  });
-  const trace = queue
-    .traceEntries()
-    .find((entry) => entry.action === "ci_repair_uncertain");
-  assert.equal(trace.update_identifier, 10);
-  assert.equal(trace.detail, `#200 ${"a".repeat(7)}`);
-  queue.close();
-  const reopened = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  assert.equal(reopened.claimNextRepair(), null);
-  reopened.close();
-});
-
-test("closes an unannounced reservation at startup instead of blocking the topic", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  mkdirSync(statePath, { recursive: true });
-  const stateStore = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  const reserved = stateStore.requestRepair({
-    updateIdentifier: 10,
-    sessionKey: "-1001234567890:7",
-    pullRequestNumber: 200,
-    failureFingerprint: JSON.stringify(["Validate"]),
-    failedChecks: ["Validate"],
-    evidence: [],
-    commitSha: "a".repeat(40),
-    maximumAttempts: 2,
-  });
-  stateStore.close();
-
-  const service = await startService({
-    environment,
-    telegram: telegramStub(),
-    github: {},
-    runner: async () => ({}),
-  });
-
-  const repair = service.ciWatches.repair(reserved.sequence);
-  assert.equal(repair.status, "aborted");
-  assert.equal(repair.outcome, "interrupted_before_queue");
-  assert.equal(service.ciWatches.hasUnreportedWork("-1001234567890:7"), false);
-  assert.equal(service.ciWatches.claimNextRepair(), null);
-  const trace = service.queue
-    .traceEntries()
-    .find((entry) => entry.action === "ci_repair_not_queued");
-  assert.equal(trace.update_identifier, 10);
-  assert.equal(trace.detail, `#200 ${"a".repeat(7)}`);
-  service.ciWatches.close();
-  service.queue.close();
-});
-
-function failingProjectGithub() {
-  return {
-    async getPullRequest() {
-      return { state: "open", headSha: "a".repeat(40) };
-    },
-    async getCommitCheckRuns() {
-      return [
-        {
-          name: "Validate",
-          status: "completed",
-          conclusion: "failure",
-          output: { summary: "Project test failed" },
-        },
-      ];
-    },
-    async getCommitStatuses() {
-      return [];
-    },
-    async getCheckRunJob() {
-      return {
-        id: 100,
-        status: "completed",
-        conclusion: "failure",
-        steps: [
-          {
-            name: "Check project",
-            status: "completed",
-            conclusion: "failure",
-            started_at: "2026-11-21T10:00:00Z",
-            completed_at: "2026-11-21T10:00:05Z",
-          },
-        ],
-      };
-    },
-    async getWorkflowJobLog() {
-      return [
-        "2026-11-21T10:00:00.000Z ##[group]Run pnpm check",
-        "2026-11-21T10:00:01.000Z ##[endgroup]",
-        "2026-11-21T10:00:02.000Z Project test failed",
-      ].join("\n");
-    },
-  };
-}
-
-test("runs a queued CI repair when the instruction queue is idle", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  const { ciWatches } = repairFixture(environment, statePath);
-  ciWatches.close();
-  const sent = [];
-  const executed = [];
-  const service = await startService({
-    environment,
-    telegram: {
-      async getMe() {
-        return { id: 999, username: "mountain_agent_bot" };
-      },
-      async sendMessage(message) {
-        sent.push(message);
-      },
-    },
-    github: failingProjectGithub(),
-    runner: async (request) => {
-      executed.push(request);
-      return {
-        outcome: "pull_request_updated",
-        report: "Pull request actualitzada.",
-      };
-    },
-  });
-
-  assert.equal(await service.ciRepairExecutor.runNext(), true);
-  assert.equal(await service.ciRepairExecutor.runNext(), false);
-  assert.equal(executed[0].kind, "repair");
-  assert.equal(executed[0].commit, "a".repeat(40));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].messageThreadIdentifier, 7);
-  assert.match(sent[0].text, /Pull request actualitzada/u);
-  service.ciWatches.close();
-  service.queue.close();
-});
-
-test("does not run a queued repair while the instruction queue is blocked", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  const { ciWatches } = repairFixture(environment, statePath);
-  ciWatches.close();
-  const controller = new AbortController();
-  let executed = false;
-  const service = await startService({
-    environment,
-    telegram: {
-      async getMe() {
-        return { id: 999, username: "mountain_agent_bot" };
-      },
-      async getUpdates() {
-        // Yield to the timers of this test while the bridge loops.
-        await new Promise((resolve) => setImmediate(resolve));
-        return [];
-      },
-      async sendMessage() {},
-    },
-    github: {},
-    runner: async () => {
-      executed = true;
-      return { outcome: "answered", report: "no hauria de passar" };
-    },
-  });
-  // The block appears at runtime, after an external result became unknown.
-  service.queue.admit({
-    updateIdentifier: 20,
-    messageIdentifier: 2020,
-    sessionKey: "-1001234567890:7",
-    authorIdentifier: 42,
-    instruction: "tasca amb resultat desconegut",
-  });
-  service.queue.next();
-  service.queue.markUncertain(20, "publication_uncertain");
-  assert.equal(service.queue.isBlocked(), true);
-
-  const running = service.bridge.run({ signal: controller.signal });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  controller.abort();
-  await running;
-
-  assert.equal(executed, false);
-  assert.equal(service.ciWatches.claimNextRepair() !== null, true);
-  service.ciWatches.close();
-  service.queue.close();
-});
-
-test("does not run another repair while one has an unknown result", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  const { ciWatches } = repairFixture(environment, statePath);
-  ciWatches.close();
-  let executions = 0;
-  const service = await startService({
-    environment,
-    telegram: {
-      async getMe() {
-        return { id: 999, username: "mountain_agent_bot" };
-      },
-      async getUpdates() {
-        await new Promise((resolve) => setImmediate(resolve));
-        return [];
-      },
-      async sendMessage() {},
-    },
-    github: failingProjectGithub(),
-    runner: async () => {
-      executions += 1;
-      return { outcome: "uncertain", report: "resultat desconegut" };
-    },
-  });
-  await service.ciRepairExecutor.runNext();
-  assert.equal(service.ciWatches.uncertainRepairCount(), 1);
-  const secondRepair = service.ciWatches.requestRepair({
-    updateIdentifier: 11,
-    sessionKey: "-1001234567890:7",
-    pullRequestNumber: 201,
-    failureFingerprint: JSON.stringify(["Validate"]),
-    failedChecks: ["Validate"],
-    evidence: [],
-    commitSha: "b".repeat(40),
-    maximumAttempts: 2,
-  });
-  service.ciWatches.queueRepair(secondRepair.sequence);
-
-  const controller = new AbortController();
-  const running = service.bridge.run({ signal: controller.signal });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  controller.abort();
-  await running;
-
-  assert.equal(executions, 1);
-  assert.equal(service.ciWatches.claimNextRepair() !== null, true);
-  service.ciWatches.close();
-  service.queue.close();
-});
-
-// A `commenting` row can only remain from the service that still posted
-// `/preview`; the current one stores every request directly as awaiting.
-function previewFixture(statePath, state) {
-  mkdirSync(statePath, { recursive: true });
-  const path = join(statePath, "preview-request.sqlite");
-  new PreviewRequestStore(path).close();
-  seedLegacyPreviewRequest(path, {
-    state,
-    updateIdentifier: 30,
-    sessionKey: "-1001234567890:7",
-    authorIdentifier: 555,
-    pullRequestNumber: 200,
-    commitSha: "a".repeat(40),
-    createdAt: "2026-11-14T10:00:00.000Z",
-  });
-}
-
-test("refuses to start with an interrupted preview comment of unknown result", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  previewFixture(statePath, "commenting");
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    await assert.rejects(
-      startService({
-        environment,
-        telegram: telegramStub(),
-        github: {},
-        runner: async () => ({}),
-      }),
-      { message: /preview request\(s\) have an unknown external result/u },
-    );
-  }
-
-  const queue = new AdmissionQueue(join(statePath, "admission.sqlite"), {
-    maxPending: 10,
-  });
-  const trace = queue
-    .traceEntries()
-    .find((entry) => entry.action === "preview_uncertain");
-  assert.equal(trace.update_identifier, 30);
-  assert.equal(trace.detail, `#200 ${"a".repeat(7)}`);
-  queue.close();
-});
-
 test("completes every local recovery before refusing the start", async (context) => {
-  const { directory, environment, statePath } = environmentFor(context);
+  const { environment, statePath } = environmentFor(context);
   mkdirSync(statePath, { recursive: true });
-  const queue = new AdmissionQueue(join(statePath, "admission.sqlite"), {
+  const queue = new AdmissionQueue(stateDatabasePath(statePath), {
     maxPending: 10,
   });
   queue.admit({
@@ -792,9 +635,9 @@ test("completes every local recovery before refusing the start", async (context)
   });
   queue.next();
   queue.close();
-  previewFixture(statePath, "commenting");
+  interruptedMerge(statePath);
 
-  // The refusal reports the instruction, but the preview must be recovered too.
+  // The refusal reports the instruction, but the merge must be recovered too.
   await assert.rejects(
     startService({
       environment,
@@ -807,82 +650,33 @@ test("completes every local recovery before refusing the start", async (context)
     },
   );
 
-  const stores = {
-    instructions: new AdmissionQueue(join(statePath, "admission.sqlite"), {
-      maxPending: 10,
-    }),
-    repairs: new CiWatchStore(join(statePath, "ci-watch.sqlite")),
-    previews: new PreviewRequestStore(
-      join(statePath, "preview-request.sqlite"),
-    ),
-  };
-  assert.equal(stores.instructions.uncertain().length, 1);
-  assert.equal(stores.previews.uncertain().length, 1);
-
-  const config = {
-    paths: {
-      repository: join(directory, "repository"),
-      // No local worktree of this topic: the case is still listed.
-      worktrees: join(directory, "missing-worktrees"),
-      state: statePath,
-    },
-  };
-  const cases = await listUncertainCases({
-    config,
-    stores,
-    github: {
-      async getAuthenticatedLogin() {
-        return "mountain-agent-bot";
-      },
-      async listIssueComments() {
-        return [];
-      },
-    },
-  });
-  assert.deepEqual(
-    cases.map((facts) => facts.kind),
-    ["instruction", "preview"],
+  const merges = new MergeRequestStore(stateDatabasePath(statePath));
+  assert.equal(
+    mergeRequestState(stateDatabasePath(statePath), 40),
+    "uncertain",
   );
-
-  const telegram = {
-    async sendMessage() {},
-  };
-  await resolveUncertainCase({
-    config,
-    stores,
-    telegram,
-    kind: "instruction",
-    updateIdentifier: 20,
-    resolution: reconcileResolutions.notPublished,
+  merges.close();
+  const traceSource = new AdmissionQueue(stateDatabasePath(statePath), {
+    maxPending: 10,
   });
-  await resolveUncertainCase({
-    config,
-    stores,
-    telegram,
-    kind: "preview",
-    updateIdentifier: 30,
-    resolution: reconcileResolutions.notCommented,
-  });
-  stores.previews.close();
-  stores.repairs.close();
-  stores.instructions.close();
-
-  const service = await startService({
-    environment,
-    telegram: telegramStub(),
-    github: {},
-    runner: async () => ({}),
-  });
-  assert.equal(service.queue.isBlocked(), false);
-  service.mergeRequests.close();
-  service.previewRequests.close();
-  service.ciWatches.close();
-  service.queue.close();
+  const actions = traceSource.traceEntries().map((entry) => entry.action);
+  traceSource.close();
+  assert.ok(actions.includes("merge_uncertain"));
+  assert.ok(actions.includes("startup_refused_uncertain"));
 });
 
 test("resumes a preview awaiting the publisher after a restart", async (context) => {
   const { environment, statePath } = environmentFor(context);
-  previewFixture(statePath, "awaiting");
+  mkdirSync(statePath, { recursive: true });
+  const store = new PublicationStore(stateDatabasePath(statePath));
+  store.record({
+    updateIdentifier: 30,
+    sessionKey: "-1001234567890:7",
+    authorIdentifier: 555,
+    pullRequestNumber: 200,
+    commitSha: "a".repeat(40),
+  });
+  store.close();
   const sent = [];
   const commit = "a".repeat(40);
   const service = await startService({
@@ -898,11 +692,7 @@ test("resumes a preview awaiting the publisher after a restart", async (context)
     github: {
       async listIssueComments() {
         return [
-          {
-            user: { login: "github-actions[bot]" },
-            body: `<!-- mountain-runners-preview -->\nPreview publicada: https://pr-200.preview.mountainrunners.cat\nCommit: \`${commit}\`.`,
-            updated_at: "2026-11-14T10:05:00Z",
-          },
+          publisherComment({ commit, updatedAt: "2026-11-14T10:05:00Z" }),
         ];
       },
       async getPullRequest() {
@@ -918,14 +708,13 @@ test("resumes a preview awaiting the publisher after a restart", async (context)
     runner: async () => ({}),
   });
   context.after(() => {
-    service.previewRequests.close();
-    service.ciWatches.close();
+    service.publications.close();
     service.queue.close();
   });
 
   await service.previewWorker.runOnce();
 
-  assert.equal(service.previewRequests.state(30), "confirmed");
+  assert.equal(service.publications.previewState(30), "confirmed");
   assert.equal(sent.length, 1);
   assert.equal(sent[0].messageThreadIdentifier, 7);
   assert.match(sent[0].text, /pr-200\.preview\.mountainrunners\.cat/u);
@@ -960,21 +749,9 @@ test("runs the preview watcher beside the bridge and stops it with the service",
   assert.equal(stopped, true);
 });
 
-const mergedPullRequest = {
-  state: "closed",
-  htmlUrl: "https://github.com/example/project/pull/200",
-  headSha: "a".repeat(40),
-  headRepository: "rboixaderg/mountain-runners",
-  draft: false,
-  baseRef: "main",
-  mergeableState: "clean",
-  merged: true,
-  mergeCommitSha: "b".repeat(40),
-};
-
 function interruptedMerge(statePath) {
   mkdirSync(statePath, { recursive: true });
-  const merges = new MergeRequestStore(join(statePath, "merge-request.sqlite"));
+  const merges = new MergeRequestStore(stateDatabasePath(statePath));
   merges.begin({
     updateIdentifier: 40,
     sessionKey: "-1001234567890:7",
@@ -999,13 +776,16 @@ test("keeps an interrupted merge uncertain, attributed in the trace, and still s
     },
     github: {
       async getPullRequest() {
-        return { ...mergedPullRequest, state: "open", merged: false };
+        return openPullRequest();
       },
     },
     runner: async () => ({}),
   });
 
-  assert.equal(service.mergeRequests.state(40), "uncertain");
+  assert.equal(
+    mergeRequestState(stateDatabasePath(statePath), 40),
+    "uncertain",
+  );
   assert.equal(sent.length, 1);
   assert.ok(
     sent[0].text.includes(`\`/merge 200 ${"a".repeat(40)}\``),
@@ -1019,7 +799,7 @@ test("keeps an interrupted merge uncertain, attributed in the trace, and still s
   assert.equal(trace.author_identifier, 555);
   assert.equal(trace.detail, `#200 ${"a".repeat(7)}`);
   service.mergeRequests.close();
-  service.ciWatches.close();
+  service.publications.close();
   service.queue.close();
 });
 
@@ -1037,15 +817,15 @@ test("closes an interrupted merge that GitHub shows as merged and tells the topi
     },
     github: {
       async getPullRequest() {
-        return mergedPullRequest;
+        return mergedPullRequest();
       },
     },
     runner: async () => ({}),
   });
 
-  assert.equal(service.mergeRequests.state(40), "merged");
+  assert.equal(mergeRequestState(stateDatabasePath(statePath), 40), "merged");
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /proposta #200 fusionada/u);
+  assert.equal(sent[0].text, mergeReports.reconciled(mergedTarget));
   assert.equal(
     service.queue
       .traceEntries()
@@ -1053,7 +833,7 @@ test("closes an interrupted merge that GitHub shows as merged and tells the topi
     true,
   );
   service.mergeRequests.close();
-  service.ciWatches.close();
+  service.publications.close();
   service.queue.close();
 });
 
@@ -1077,14 +857,29 @@ async function runMergeCommand(
   {
     membershipAtExecution = "member",
     membershipAtAdmission = "member",
+    membershipStatuses = null,
     updates = [mergeCommandUpdate(100)],
+    followups = [],
     prepare = () => {},
+    deliveredPreview = true,
+    ciNoticePending = false,
+    maxPendingInstructions,
+    // Writes the publication before the start instead of recording it.
+    seed,
+    github = mergeGithub(),
   },
 ) {
-  const { environment } = environmentFor(context);
+  const { environment, statePath } = environmentFor(context);
+  if (maxPendingInstructions !== undefined) {
+    environment.MOUNTAIN_AGENT_MAX_PENDING_INSTRUCTIONS = String(
+      maxPendingInstructions,
+    );
+  }
+  seed?.(statePath);
   const replies = [];
+  const answers = [];
+  const markupEdits = [];
   const membershipChecks = [];
-  const merges = [];
   const commit = "a".repeat(40);
   const service = await startService({
     environment,
@@ -1095,6 +890,13 @@ async function runMergeCommand(
       },
       async getChatMember() {
         membershipChecks.push("checked");
+        if (membershipStatuses !== null) {
+          const index = Math.min(
+            membershipChecks.length - 1,
+            membershipStatuses.length - 1,
+          );
+          return { status: membershipStatuses[index] };
+        }
         return {
           status:
             membershipChecks.length === 1
@@ -1104,50 +906,289 @@ async function runMergeCommand(
       },
       async sendMessage(message) {
         replies.push(message.text);
+        return { message_id: 70 + replies.length };
+      },
+      async answerCallbackQuery({ callbackIdentifier, text }) {
+        answers.push({ callbackIdentifier, text });
+      },
+      async editMessageReplyMarkup(edit) {
+        markupEdits.push(edit);
       },
     },
-    github: {
-      async getPullRequest() {
-        return {
-          ...mergedPullRequest,
-          state: "open",
-          merged: false,
-          mergeCommitSha: null,
-        };
-      },
-      async getCommitCheckRuns() {
-        return [
-          { name: "Validate", status: "completed", conclusion: "success" },
-        ];
-      },
-      async getCommitStatuses() {
-        return [];
-      },
-      async mergePullRequest({ number, sha }) {
-        merges.push({ number, sha });
-        return { mergeCommitSha: "b".repeat(40) };
-      },
-    },
+    github,
   });
-  service.ciWatches.add({
-    updateIdentifier: 10,
-    sessionKey: "-1001234567890:7",
-    pullRequestNumber: 200,
-    commitSha: commit,
-  });
-  service.ciWatches.beginSend(10, "success");
-  service.ciWatches.finishSend(10);
+  if (seed === undefined) {
+    service.publications.record({
+      updateIdentifier: 10,
+      sessionKey: "-1001234567890:7",
+      authorIdentifier: 42,
+      pullRequestNumber: 200,
+      commitSha: commit,
+    });
+    if (!ciNoticePending) service.publications.finishCiNotice(10, "success");
+    if (deliveredPreview) {
+      service.publications.finishPreview(
+        10,
+        commit,
+        "confirmed",
+        "https://pr-200.preview.mountainrunners.cat",
+        51,
+      );
+    }
+  }
 
   await service.bridge.pollOnce();
   prepare(service);
   await service.bridge.executeNext();
+  for (const followup of followups) {
+    // A follow-up is one update or one batch read together, so a test can keep
+    // two clicks pending at the same time.
+    const batch = Array.isArray(followup) ? followup : [followup];
+    updates.push(...batch);
+    await service.bridge.pollOnce();
+    for (let index = 0; index < batch.length; index += 1) {
+      await service.bridge.executeNext();
+    }
+  }
 
-  const outcome = { replies, membershipChecks, merges, service };
+  const outcome = {
+    replies,
+    answers,
+    markupEdits,
+    membershipChecks,
+    merges: github.merges,
+    service,
+  };
   service.mergeRequests.close();
-  service.ciWatches.close();
+  service.publications.close();
   service.queue.close();
   return outcome;
 }
+
+/** An ordinary instruction of the topic: a reply to a message of the bot. */
+function topicMessage(updateIdentifier, text) {
+  const { message } = mergeCommandUpdate(updateIdentifier);
+  return {
+    update_id: updateIdentifier,
+    message: {
+      ...message,
+      from: { id: 555, is_bot: false },
+      text,
+      entities: [],
+      reply_to_message: {
+        message_id: 60,
+        chat: message.chat,
+        message_thread_id: message.message_thread_id,
+        from: { id: 999, is_bot: true },
+      },
+    },
+  };
+}
+
+/** A click on one of the service's own messages in the configured topic. */
+function mergeClick(
+  updateIdentifier,
+  messageIdentifier,
+  author = 555,
+  data = mergeCallbackActions.publish,
+) {
+  const { message } = mergeCommandUpdate(updateIdentifier);
+  return {
+    update_id: updateIdentifier,
+    callback_query: {
+      id: `click-${updateIdentifier}`,
+      from: { id: author, is_bot: false },
+      message: {
+        ...message,
+        message_id: messageIdentifier,
+        from: { id: 999, is_bot: true },
+        text: undefined,
+        entities: undefined,
+      },
+      data,
+    },
+  };
+}
+
+test("the current preview receives only the fixed question and only its author's click merges", async (context) => {
+  const { replies, merges, membershipChecks, answers, markupEdits } =
+    await runMergeCommand(context, {
+      updates: [mergeClick(100, 51)],
+      followups: [
+        mergeClick(101, 71, 556, mergeCallbackActions.confirm),
+        mergeClick(103, 71, 555, mergeCallbackActions.confirm),
+        mergeClick(104, 71, 555, mergeCallbackActions.confirm),
+      ],
+    });
+  // The question and the merge result. A click that authorizes nothing is
+  // answered privately, so the topic receives no noise.
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [
+      undefined,
+      mergeCallbackAnswers.otherMember,
+      undefined,
+      mergeCallbackAnswers.usedQuestion,
+    ],
+  );
+  // The question ends with its answer: its buttons are removed once.
+  assert.deepEqual(
+    markupEdits.map((edit) => [edit.messageIdentifier, edit.replyMarkup]),
+    [[71, mergeKeyboards.removed]],
+  );
+  assert.equal(membershipChecks.length, 6);
+});
+
+test("revoking membership between the question and the confirmation refuses the merge", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    // 1: publish admission, 2: publish execution,
+    // 3: confirmation admission, 4: confirmation execution (revoked)
+    membershipStatuses: ["member", "member", "member", "left"],
+    updates: [mergeClick(100, 51)],
+    followups: [mergeClick(101, 71, 555, mergeCallbackActions.confirm)],
+  });
+  assert.equal(replies.length, 2);
+  assert.equal(replies[0], mergeReports.question);
+  assert.equal(replies[1], mergeReports.membershipRevoked);
+  assert.deepEqual(merges, []);
+});
+
+test("a repeated confirm click never blocks the merge it authorizes", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    updates: [mergeClick(100, 51)],
+    followups: [
+      [
+        mergeClick(101, 71, 555, mergeCallbackActions.confirm),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+    ],
+  });
+
+  // The second click waits in the queue while the first merges: a click is not
+  // work of the topic, so it never blocks the authorization it belongs to.
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+    mergeReports.alreadyHandled,
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+});
+
+test("a confirmation rejected by a full queue can be retried", async (context) => {
+  const { answers, replies, merges } = await runMergeCommand(context, {
+    maxPendingInstructions: 1,
+    updates: [mergeClick(100, 51)],
+    followups: [
+      [
+        mergeClick(101, 51, 556),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+      mergeClick(103, 71, 555, mergeCallbackActions.confirm),
+    ],
+  });
+
+  assert.deepEqual(
+    answers.map(({ text }) => text),
+    [undefined, undefined, bridgeMessages.queueFull, undefined],
+  );
+  assert.deepEqual(replies, [
+    mergeReports.question,
+    mergeReports.question,
+    mergeReports.merged(mergedTarget),
+  ]);
+  assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
+});
+
+test("cancel ends the question without merging and the next click merges nothing", async (context) => {
+  const { replies, merges, markupEdits, answers } = await runMergeCommand(
+    context,
+    {
+      updates: [mergeClick(100, 51)],
+      followups: [
+        mergeClick(101, 71, 555, mergeCallbackActions.cancel),
+        mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+      ],
+    },
+  );
+
+  assert.deepEqual(replies, [mergeReports.question, mergeReports.cancelled]);
+  assert.deepEqual(merges, []);
+  assert.deepEqual(
+    markupEdits.map((edit) => [edit.messageIdentifier, edit.replyMarkup]),
+    [[71, mergeKeyboards.removed]],
+  );
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [undefined, undefined, mergeCallbackAnswers.usedQuestion],
+  );
+});
+
+test("pending checks ask the person to press the button again instead of asking the question", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    github: mergeGithub({
+      checkRuns: [{ name: "Validate", status: "in_progress" }],
+    }),
+    updates: [mergeClick(100, 51)],
+  });
+
+  assert.deepEqual(replies, [mergeReports.checksPending]);
+  assert.deepEqual(merges, []);
+});
+
+test("a delivered preview with an unreported CI result asks the editor to retry", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    ciNoticePending: true,
+    updates: [mergeClick(100, 51)],
+  });
+  assert.deepEqual(replies, [mergeReports.checksPending]);
+  assert.deepEqual(merges, []);
+});
+
+test("a denied click receives a private answer in Catalan", async (context) => {
+  const { answers, replies, merges } = await runMergeCommand(context, {
+    membershipAtAdmission: "left",
+    updates: [mergeClick(100, 51)],
+  });
+  assert.deepEqual(
+    answers.map(({ text }) => text),
+    ["No pots fer servir aquest botó."],
+  );
+  assert.deepEqual(replies, []);
+  assert.deepEqual(merges, []);
+});
+
+test("work of the topic between the question and the click ends the question", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    updates: [mergeClick(100, 51)],
+    followups: [
+      topicMessage(101, "afegeix una prova sintètica"),
+      mergeClick(102, 71, 555, mergeCallbackActions.confirm),
+    ],
+  });
+
+  assert.equal(replies[0], mergeReports.question);
+  assert.equal(replies.at(-1), mergeReports.staleQuestion);
+  assert.deepEqual(merges, []);
+});
+
+test("a click on a notice the service does not have is answered privately and becomes no work", async (context) => {
+  const { replies, merges, answers } = await runMergeCommand(context, {
+    updates: [mergeClick(100, 99)],
+  });
+  // No question, no merge and no topic message: the click was answered in
+  // private and never became an instruction.
+  assert.deepEqual(replies, []);
+  assert.deepEqual(
+    answers.map((answer) => answer.text),
+    [mergeCallbackAnswers.staleNotice],
+  );
+  assert.deepEqual(merges, []);
+});
 
 test("merges through the bridge after verifying the membership again at execution", async (context) => {
   const { replies, membershipChecks, merges } = await runMergeCommand(context, {
@@ -1156,7 +1197,34 @@ test("merges through the bridge after verifying the membership again at executio
 
   assert.equal(membershipChecks.length, 2);
   assert.deepEqual(merges, [{ number: 200, sha: "a".repeat(40) }]);
-  assert.match(replies.at(-1), /La proposta #200 ja està fusionada/u);
+  assert.equal(replies.at(-1), mergeReports.merged(mergedTarget));
+});
+
+test("a green CI notice without a delivered preview cannot authorize a merge through the bridge", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    deliveredPreview: false,
+  });
+
+  assert.deepEqual(merges, []);
+  assert.equal(replies.at(-1), mergeReports.noDeliveredPreview);
+});
+
+test("a newer publication without a delivered preview invalidates the earlier notice even at the same SHA", async (context) => {
+  const { replies, merges } = await runMergeCommand(context, {
+    prepare: ({ publications }) => {
+      publications.record({
+        updateIdentifier: 11,
+        sessionKey: "-1001234567890:7",
+        authorIdentifier: 42,
+        pullRequestNumber: 200,
+        commitSha: "a".repeat(40),
+      });
+      publications.finishCiNotice(11, "success");
+    },
+  });
+
+  assert.deepEqual(merges, []);
+  assert.equal(replies.at(-1), mergeReports.noDeliveredPreview);
 });
 
 test("keeps the result of a merge for the next turn of the session", async (context) => {
@@ -1164,12 +1232,7 @@ test("keeps the result of a merge for the next turn of the session", async (cont
 
   const notes = service.sessionNotes.claim("-1001234567890:7");
   assert.equal(notes.length, 1);
-  assert.match(notes[0].text, /La proposta #200 ja està fusionada/u);
-  assert.equal(
-    service.sessionNotes.lastReply("-1001234567890:7"),
-    notes[0].text,
-    "the service report is also the last text of the topic",
-  );
+  assert.equal(notes[0].text, mergeReports.merged(mergedTarget));
   service.sessionNotes.close();
 });
 
@@ -1180,7 +1243,7 @@ test("does not merge when the author left the group between admission and execut
 
   assert.equal(membershipChecks.length, 2);
   assert.deepEqual(merges, []);
-  assert.match(replies.at(-1), /Ja no constes com a membre del grup/u);
+  assert.equal(replies.at(-1), mergeReports.membershipRevoked);
 });
 
 test("never reaches the merge for a command outside the configured group topic or from a non-member", async (context) => {
@@ -1215,53 +1278,48 @@ test("refuses the merge while the topic has another instruction waiting", async 
   });
 
   assert.deepEqual(merges, []);
-  assert.match(replies.at(-1), /feina més nova que l'últim avís/u);
-});
-
-test("refuses the merge while an automatic repair is reserved for the topic", async (context) => {
-  const { merges, replies } = await runMergeCommand(context, {
-    prepare: (service) => {
-      service.ciWatches.requestRepair({
-        updateIdentifier: 10,
-        sessionKey: "-1001234567890:7",
-        pullRequestNumber: 200,
-        failureFingerprint: "fingerprint",
-        failedChecks: ["Validate"],
-        evidence: [],
-        commitSha: "c".repeat(40),
-        maximumAttempts: 2,
-      });
-    },
-  });
-
-  assert.deepEqual(merges, []);
-  assert.match(replies.at(-1), /feina més nova que l'últim avís/u);
+  assert.equal(
+    replies.at(-1),
+    mergeReports.newerWork({ pullRequestNumber: 200 }),
+  );
 });
 
 test("keeps the older notice blocked after reconciling a publication without a watch", async (context) => {
   const { directory, environment, statePath } = environmentFor(context);
   mkdirSync(statePath, { recursive: true });
-  // The installation already ran the identifier migration.
   openIdentifierNames(statePath);
   const topic = "-1001234567890:7";
   const greenCommit = "a".repeat(40);
   const publishedCommit = "c".repeat(40);
   const publishedPullRequest = 201;
 
-  // A's green notice was delivered.
-  const watches = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  watches.add({
-    updateIdentifier: 10,
-    sessionKey: topic,
-    pullRequestNumber: 200,
-    commitSha: greenCommit,
-  });
-  watches.beginSend(10, "success");
-  watches.finishSend(10);
-  watches.close();
-  // B was published, but registering its watch failed: the instruction is
+  const publications = new PublicationStore(stateDatabasePath(statePath));
+  context.after(() => publications.close());
+  function deliverPreview(updateIdentifier, pullRequestNumber, commitSha) {
+    publications.record({
+      updateIdentifier,
+      sessionKey: topic,
+      authorIdentifier: 42,
+      pullRequestNumber,
+      commitSha,
+    });
+    assert.equal(
+      publications.finishPreview(
+        updateIdentifier,
+        commitSha,
+        "confirmed",
+        `https://pr-${pullRequestNumber}.preview.mountainrunners.cat`,
+        updateIdentifier + 50,
+      ),
+      true,
+    );
+  }
+  // A's green notice and preview were delivered.
+  deliverPreview(10, 200, greenCommit);
+  publications.finishCiNotice(10, "success");
+  // B was published, but recording it failed: the instruction is
   // unknown until a person reconciles it.
-  const queue = new AdmissionQueue(join(statePath, "admission.sqlite"), {
+  const queue = new AdmissionQueue(stateDatabasePath(statePath), {
     maxPending: 10,
   });
   queue.admit({
@@ -1276,14 +1334,19 @@ test("keeps the older notice blocked after reconciling a publication without a w
   queue.close();
 
   // The operator confirms the publication with its pull request: the command
-  // restores the watch the failed registration lost.
+  // restores the record the failed registration lost.
   const reconcileStores = {
-    instructions: new AdmissionQueue(join(statePath, "admission.sqlite"), {
+    instructions: new AdmissionQueue(stateDatabasePath(statePath), {
       maxPending: 10,
     }),
-    repairs: new CiWatchStore(join(statePath, "ci-watch.sqlite")),
-    previews: null,
+    publications,
+    topicJobs: new TopicJobStore(stateDatabasePath(statePath)),
   };
+  reconcileStores.topicJobs.bind({
+    sessionKey: topic,
+    branch: "feat/agent-synthetic-change-20",
+    pullRequestNumber: publishedPullRequest,
+  });
   await resolveUncertainCase({
     config: {
       paths: {
@@ -1301,8 +1364,8 @@ test("keeps the older notice blocked after reconciling a publication without a w
     pullRequestNumber: publishedPullRequest,
   });
   assert.deepEqual(
-    reconcileStores.repairs
-      .pending()
+    publications
+      .pendingCiWatches()
       .map((row) => [
         row.update_identifier,
         row.pull_request_number,
@@ -1310,14 +1373,14 @@ test("keeps the older notice blocked after reconciling a publication without a w
       ]),
     [[20, publishedPullRequest, publishedCommit]],
   );
-  reconcileStores.repairs.close();
+  reconcileStores.topicJobs.close();
   reconcileStores.instructions.close();
 
   async function mergeOnce(updateIdentifier) {
     const merges = [];
     const replies = [];
     const service = await startService({
-      environment,
+      environment: { ...environment },
       telegram: {
         ...telegramStub(),
         async getUpdates() {
@@ -1341,6 +1404,7 @@ test("keeps the older notice blocked after reconciling a publication without a w
             mergeableState: "clean",
             merged: false,
             mergeCommitSha: null,
+            previewLabeled: true,
           };
         },
         async getCommitCheckRuns() {
@@ -1351,6 +1415,15 @@ test("keeps the older notice blocked after reconciling a publication without a w
         async getCommitStatuses() {
           return [];
         },
+        async getChangedPaths() {
+          const paths = ["apps/web/src/content/posts/la-cursa.yaml"];
+          return { paths, presentPaths: paths };
+        },
+        async getTreeModes() {
+          return new Map([
+            ["apps/web/src/content/posts/la-cursa.yaml", "100644"],
+          ]);
+        },
         async mergePullRequest({ number, sha }) {
           merges.push({ number, sha });
           return { mergeCommitSha: "b".repeat(40) };
@@ -1360,23 +1433,25 @@ test("keeps the older notice blocked after reconciling a publication without a w
     await service.bridge.pollOnce();
     await service.bridge.executeNext();
     service.mergeRequests.close();
-    service.ciWatches.close();
+    service.publications.close();
     service.queue.close();
     return { merges, replies };
   }
 
-  // The confirmed publication is still unreported: A must not be merged.
+  // The reconciled publication has no delivered preview: A must not be merged.
   const refused = await mergeOnce(100);
   assert.deepEqual(refused.merges, []);
-  assert.match(refused.replies.at(-1), /feina més nova que l'últim avís/u);
+  assert.match(refused.replies.at(-1), /preview/iu);
 
-  // The restored watch reports the publication; only then the merge resolves.
-  const delivered = new CiWatchStore(join(statePath, "ci-watch.sqlite"));
-  assert.equal(delivered.beginSend(20, "success"), true);
-  assert.equal(delivered.finishSend(20), true);
-  delivered.close();
+  // A green notice does not replace the new publication's preview.
+  assert.equal(publications.finishCiNotice(20, "success"), true);
 
-  const resolved = await mergeOnce(200);
+  const stillRefused = await mergeOnce(200);
+  assert.deepEqual(stillRefused.merges, []);
+  assert.match(stillRefused.replies.at(-1), /preview/iu);
+
+  deliverPreview(20, publishedPullRequest, publishedCommit);
+  const resolved = await mergeOnce(300);
   assert.deepEqual(resolved.merges, [
     { number: publishedPullRequest, sha: publishedCommit },
   ]);
@@ -1427,7 +1502,7 @@ test("still runs an instruction admitted before its author left the group", asyn
     },
   });
   context.after(() => {
-    service.ciWatches.close();
+    service.publications.close();
     service.queue.close();
   });
 
@@ -1439,272 +1514,114 @@ test("still runs an instruction admitted before its author left the group", asyn
   assert.ok(replies.some((reply) => /Canvi publicat/u.test(reply)));
 });
 
-test("verifies the membership again when the preview request runs", async (context) => {
-  const { environment } = environmentFor(context);
-  const commit = "a".repeat(40);
-  const membershipReads = [];
-  const memberStatus = { value: "left" };
+test("prunes a finished topic worktree when idle and skips it while an instruction is running", async (context) => {
+  const { environment, statePath } = environmentFor(context);
+  const repository = environment.MOUNTAIN_AGENT_REPOSITORY_PATH;
+  const worktreeRoot = environment.MOUNTAIN_AGENT_WORKTREE_PATH;
+  const origin = `${repository}-origin.git`;
+  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
+  await executeFile("git", ["clone", origin, repository]);
+  writeFileSync(join(repository, "README.md"), "synthetic\n");
+  for (const argumentsList of [
+    ["add", "README.md"],
+    ["commit", "-m", "chore: initial"],
+    ["push", "origin", "main"],
+  ]) {
+    await executeFile("git", [
+      "-C",
+      repository,
+      "-c",
+      "user.name=Synthetic",
+      "-c",
+      "user.email=synthetic@example.test",
+      ...argumentsList,
+    ]);
+  }
+  mkdirSync(statePath, { recursive: true });
+  const names = openIdentifierNames(statePath);
+  const sessionKey = "-1001234567890:77";
+  const branch = "fix/finished-topic-0077";
+  const worktree = await ensureSessionWorktree({
+    repositoryPath: repository,
+    worktreeRoot,
+    name: names.worktreeName(sessionKey),
+  });
+  await createBranch({ worktree, branch });
+  const { stdout: head } = await executeFile("git", [
+    "-C",
+    worktree.path,
+    "rev-parse",
+    "HEAD",
+  ]);
+  recordPublication(worktree, head.trim());
+  const topicJobs = new TopicJobStore(stateDatabasePath(statePath));
+  topicJobs.bind({ sessionKey, branch, pullRequestNumber: 77 });
+  topicJobs.close();
+
+  const pullRequestState = { state: "open", merged: false, headRef: branch };
+  let admitDuringPullRequestRead = () => {};
   const service = await startService({
     environment,
-    telegram: {
-      ...telegramStub(),
-      async getChatMember({ chatIdentifier, userIdentifier }) {
-        membershipReads.push({ chatIdentifier, userIdentifier });
-        return { status: memberStatus.value };
-      },
-    },
+    telegram: telegramStub(),
     github: {
       async getPullRequest() {
-        return {
-          state: "open",
-          headSha: commit,
-          headRepository: "rboixaderg/mountain-runners",
-          previewLabeled: true,
-        };
+        admitDuringPullRequestRead();
+        return { ...pullRequestState };
       },
     },
     runner: async () => ({}),
   });
-  context.after(() => {
-    service.previewRequests.close();
-    service.ciWatches.close();
-    service.queue.close();
-  });
-  service.ciWatches.add({
-    updateIdentifier: 10,
-    sessionKey: "-1001234567890:7",
-    pullRequestNumber: 200,
-    commitSha: commit,
-  });
-  service.ciWatches.beginSend(10, "success");
-  service.ciWatches.finishSend(10);
-  const previewRequest = (updateIdentifier) => ({
-    updateIdentifier,
-    sessionKey: "-1001234567890:7",
+  context.after(() => service.closeStateStores());
+  assert.equal(existsSync(worktree.path), true);
+
+  // While an instruction is running, finished-topic pruning must not touch worktrees.
+  pullRequestState.state = "closed";
+  pullRequestState.merged = true;
+  service.queue.admit({
+    updateIdentifier: 900,
+    messageIdentifier: 901,
+    sessionKey,
     authorIdentifier: 555,
-    instruction: "obre la preview",
+    instruction: "in flight",
   });
+  const running = service.queue.next();
+  assert.equal(running?.updateIdentifier, 900);
+  await service.applyRetention();
+  assert.equal(existsSync(worktree.path), true);
 
-  const revoked = await service.previewWorker.handle(previewRequest(20));
-
-  const refusal = service.queue
-    .traceEntries()
-    .find((entry) => entry.action === "preview_refused");
-  assert.match(revoked.report, /no constes com a membre/u);
-  assert.equal(service.previewRequests.state(20), undefined);
-  assert.equal(refusal.detail, "membership_revoked");
-
-  memberStatus.value = "member";
-  const verified = await service.previewWorker.handle(previewRequest(21));
-  const verifiedTrace = service.queue
-    .traceEntries()
-    .find((entry) => entry.action === "preview_membership_verified");
-
-  assert.match(verified.report, /La preview d'aquest canvi s'està preparant/u);
-  assert.equal(service.previewRequests.state(21), "awaiting");
-  assert.equal(verifiedTrace.detail, "#200");
-  assert.equal(verifiedTrace.author_identifier, 555);
-  // Only the configured group and the request author are asked, twice: once
-  // for the refused request and once for the accepted one.
-  assert.deepEqual(membershipReads, [
-    { chatIdentifier: "-1001234567890", userIdentifier: 555 },
-    { chatIdentifier: "-1001234567890", userIdentifier: 555 },
-  ]);
-});
-
-test("renames a legacy worktree and creates the private salt before serving", async (context) => {
-  const { directory, environment, statePath } = environmentFor(context);
-  const legacy = await repositoryWithLegacyWorktree(environment);
-  const service = await startService({
-    environment,
-    signal: new AbortController().signal,
-    telegram: telegramStub(),
-    github: {},
-    runner: async () => ({ outcome: "answered", report: "ok" }),
+  // Polling continues during a turn: a newly admitted instruction of the topic
+  // waits in the queue, and retention must not touch its worktree first.
+  service.queue.complete(900, "done");
+  service.queue.admit({
+    updateIdentifier: 902,
+    messageIdentifier: 903,
+    sessionKey,
+    authorIdentifier: 555,
+    instruction: "waiting",
   });
+  await service.applyRetention();
+  assert.equal(existsSync(worktree.path), true);
 
-  try {
-    const names = openIdentifierNames(statePath);
-    const migrated = join(
-      environment.MOUNTAIN_AGENT_WORKTREE_PATH,
-      names.worktreeName("-1001234567890:7"),
-    );
-    assert.equal(existsSync(migrated), true);
-    assert.equal(existsSync(legacy.path), false);
-    assert.equal(
-      existsSync(join(migrated, "pending.txt")),
-      true,
-      "the worktree keeps its work",
-    );
-    const worktreeName = names.worktreeName("-1001234567890:7");
-    assert.equal(
-      readFileSync(join(migrated, ".git"), "utf8"),
-      `gitdir: ${join(
-        realpathSync(environment.MOUNTAIN_AGENT_REPOSITORY_PATH),
-        ".git",
-        "worktrees",
-        worktreeName,
-      )}\n`,
-      "the marker the sandbox reads names the opaque administrative directory",
-    );
-    assert.deepEqual(
-      readdirSync(
-        join(environment.MOUNTAIN_AGENT_REPOSITORY_PATH, ".git", "worktrees"),
-      ),
-      [worktreeName],
-    );
-    const saltPath = join(statePath, "identifier-salt");
-    assert.equal((statSync(saltPath).mode & 0o777).toString(8), "600");
-    assert.equal(
-      readFileSync(saltPath, "utf8").includes("1001234567890"),
-      false,
-      "the salt is random and carries no identifier",
-    );
-    assert.equal(directory.includes("topic_"), false);
-  } finally {
-    service.ciWatches.close();
-    service.previewRequests.close();
-    service.mergeRequests.close();
-    service.queue.close();
-  }
-});
+  // Once idle, retention removes the clean published merged-topic worktree.
+  service.queue.next();
+  service.queue.complete(902, "done");
 
-test("refuses to start when a legacy worktree cannot be renamed", async (context) => {
-  const { environment, statePath } = environmentFor(context);
-  await repositoryWithLegacyWorktree(environment);
-  const names = openIdentifierNames(statePath);
-  mkdirSync(
-    join(
-      environment.MOUNTAIN_AGENT_WORKTREE_PATH,
-      names.worktreeName("-1001234567890:7"),
-    ),
-    { recursive: true },
-  );
-  const events = [];
+  admitDuringPullRequestRead = () => {
+    service.queue.admit({
+      updateIdentifier: 904,
+      messageIdentifier: 905,
+      sessionKey,
+      authorIdentifier: 555,
+      instruction: "admitted during the pull request lookup",
+    });
+  };
+  await service.applyRetention();
+  const admitted = service.queue.next();
+  assert.equal(admitted?.updateIdentifier, 904);
+  assert.equal(existsSync(worktree.path), true);
+  service.queue.complete(904, "done");
 
-  await assert.rejects(
-    startService({
-      environment,
-      signal: new AbortController().signal,
-      logger: (event) => events.push(event),
-      telegram: telegramStub(),
-      github: {},
-      runner: async () => ({ outcome: "answered", report: "ok" }),
-    }),
-    { message: /could not be renamed/u },
-  );
-  assert.deepEqual(events, ["worktree_migration_failed"]);
-});
-
-test("refuses to start when a worktree Git marker is a symbolic link", async (context) => {
-  const { directory, environment, statePath } = environmentFor(context);
-  const worktree = await repositoryWithLegacyWorktree(environment);
-  const witness = join(directory, "private-state.sqlite");
-  writeFileSync(witness, "private\n");
-  rmSync(join(worktree.path, ".git"));
-  symlinkSync(witness, join(worktree.path, ".git"));
-  const events = [];
-  const details = [];
-
-  await assert.rejects(
-    startService({
-      environment,
-      signal: new AbortController().signal,
-      logger: (event, detail) => {
-        events.push(event);
-        details.push(detail);
-      },
-      telegram: telegramStub(),
-      github: {},
-      runner: async () => ({ outcome: "answered", report: "ok" }),
-    }),
-    { message: /could not be renamed/u },
-  );
-  const names = openIdentifierNames(statePath);
-  assert.deepEqual(events, [
-    "worktree_marker_untrusted",
-    "worktree_migration_failed",
-  ]);
-  assert.equal(details[0], names.worktreeName("-1001234567890:7"));
-  assert.match(details[1], /not a regular file/u);
-  assert.equal(readFileSync(witness, "utf8"), "private\n");
-  assert.equal(lstatSync(join(worktree.path, ".git")).isSymbolicLink(), true);
-  assert.equal(
-    existsSync(
-      join(environment.MOUNTAIN_AGENT_WORKTREE_PATH, "topic_n1001234567890_7"),
-    ),
-    true,
-    "nothing is renamed",
-  );
-});
-
-/** The start refusal shared by an untrusted marker and an untrusted gitdir. */
-async function assertStartRefused({ environment, statePath, events, details }) {
-  await assert.rejects(
-    startService({
-      environment,
-      signal: new AbortController().signal,
-      logger: (event, detail) => {
-        events.push(event);
-        details.push(detail);
-      },
-      telegram: telegramStub(),
-      github: {},
-      runner: async () => ({ outcome: "answered", report: "ok" }),
-    }),
-    { message: /could not be renamed/u },
-  );
-  const names = openIdentifierNames(statePath);
-  assert.deepEqual(events, [
-    "worktree_marker_untrusted",
-    "worktree_migration_failed",
-  ]);
-  assert.equal(details[0], names.worktreeName("-1001234567890:7"));
-  assert.match(details[1], /not a regular file with one link/u);
-  assert.equal(
-    existsSync(
-      join(environment.MOUNTAIN_AGENT_WORKTREE_PATH, "topic_n1001234567890_7"),
-    ),
-    true,
-    "nothing is renamed",
-  );
-}
-
-test("refuses to start when the worktree Git marker is a hard link", async (context) => {
-  const { directory, environment, statePath } = environmentFor(context);
-  const worktree = await repositoryWithLegacyWorktree(environment);
-  const markerPath = join(worktree.path, ".git");
-  const witness = join(directory, "private-state.sqlite");
-  writeFileSync(witness, `gitdir: ${worktree.gitDirectory}\n`);
-  rmSync(markerPath);
-  linkSync(witness, markerPath);
-  const events = [];
-  const details = [];
-
-  await assertStartRefused({ environment, statePath, events, details });
-
-  assert.equal(
-    readFileSync(witness, "utf8"),
-    `gitdir: ${worktree.gitDirectory}\n`,
-  );
-  assert.equal(statSync(markerPath).nlink, 2);
-  assert.equal(lstatSync(markerPath).isFile(), true);
-});
-
-test("refuses to start when the administrative gitdir file is a hard link", async (context) => {
-  const { directory, environment, statePath } = environmentFor(context);
-  const worktree = await repositoryWithLegacyWorktree(environment);
-  const gitdirPath = join(worktree.gitDirectory, "gitdir");
-  const registration = readFileSync(gitdirPath, "utf8");
-  const witness = join(directory, "private-state.sqlite");
-  writeFileSync(witness, registration);
-  rmSync(gitdirPath);
-  linkSync(witness, gitdirPath);
-  const events = [];
-  const details = [];
-
-  await assertStartRefused({ environment, statePath, events, details });
-
-  assert.equal(readFileSync(witness, "utf8"), registration);
-  assert.equal(statSync(gitdirPath).nlink, 2);
+  admitDuringPullRequestRead = () => {};
+  await service.applyRetention();
+  assert.equal(existsSync(worktree.path), false);
 });

@@ -1,26 +1,17 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  rmdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { promisify } from "node:util";
 import { test } from "node:test";
-import { AdmissionQueue } from "telegram-pi-bridge/sessions";
-import { reconcileResolutions } from "../../policy/development.mjs";
-import { CiWatchStore } from "../../repository/ci-watch-store.mjs";
-import { openIdentifierNames } from "../../repository/identifiers.mjs";
+import { InspectableQueue as AdmissionQueue } from "../../../../../packages/telegram-pi-bridge/test/inspectable-queue.mjs";
 import {
-  PreviewRequestStore,
-  previewStates,
-} from "../../repository/preview-request-store.mjs";
-import { seedUncertainPreviewRequest } from "../../repository/test-support/preview-requests.mjs";
+  mergeSynchronizationRequestedAction,
+  reconcileResolutions,
+} from "../../policy/development.mjs";
+import { InspectableMergeRequestStore } from "../../repository/test-support/merge-request-state.mjs";
+import { openIdentifierNames } from "../../repository/identifiers.mjs";
+import { PublicationStore } from "../../repository/publication-store.mjs";
+import { TopicJobStore } from "../../repository/topic-job-store.mjs";
 import {
   commitAll,
   createBranch,
@@ -32,69 +23,48 @@ import {
   listUncertainCases,
   resolveUncertainCase,
 } from "./uncertain-cases.mjs";
+import {
+  createGitRepository,
+  git,
+} from "../../repository/test-support/git-repository.mjs";
+import { recordingTelegram } from "../../workflow/test-support/telegram.mjs";
 
-const executeFile = promisify(execFile);
 const pullRequestNumber = 42;
-const failedCommit = "a".repeat(40);
 const publishedCommitSha = "c".repeat(40);
 const sessionKeyOne = "-1001234567890:7";
 const sessionKeyTwo = "-1001234567890:8";
-const sessionKeyThree = "-1001234567890:9";
 const privateInstruction = "synthetic private instruction";
-const requestInstant = "2026-11-14T10:00:00.000Z";
-const reconcileInstant = "2026-11-14T11:00:00.000Z";
-
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
 
 async function fixture(context) {
-  const directory = mkdtempSync(join(tmpdir(), "mr-agent-reconcile-"));
-  const origin = join(directory, "origin.git");
-  const repository = join(directory, "repository");
+  const { directory, repository } = await createGitRepository(
+    context,
+    "mr-agent-reconcile-",
+  );
   const worktreeRoot = join(directory, "worktrees");
   const state = join(directory, "state");
   mkdirSync(state);
-  // The installation already ran the identifier migration: instruction cases
-  // can be attributed without the command creating anything.
+  // The installation has its salt: instruction cases can be attributed without
+  // the command creating anything.
   openIdentifierNames(state);
 
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, repository]);
-  writeFileSync(join(repository, "README.md"), "synthetic\n");
-  await git(repository, ["add", "README.md"]);
-  await git(repository, ["commit", "-m", "chore: initial"]);
-  await git(repository, ["push", "origin", "main"]);
-
+  const databasePath = join(state, "agent.sqlite");
   const stores = {
-    instructions: new AdmissionQueue(join(state, "admission.sqlite"), {
-      maxPending: 10,
-    }),
-    repairs: new CiWatchStore(join(state, "ci-watch.sqlite")),
-    previews: new PreviewRequestStore(join(state, "preview-request.sqlite")),
+    instructions: new AdmissionQueue(databasePath, { maxPending: 10 }),
+    publications: new PublicationStore(databasePath),
+    merges: new InspectableMergeRequestStore(databasePath),
+    topicJobs: new TopicJobStore(databasePath),
   };
   context.after(() => {
-    stores.previews.close();
-    stores.repairs.close();
+    stores.topicJobs.close();
+    stores.merges.close();
+    stores.publications.close();
     stores.instructions.close();
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    });
   });
   return {
-    config: { paths: { repository, worktrees: worktreeRoot, state } },
+    config: {
+      paths: { repository, worktrees: worktreeRoot, state },
+      github: { repository: "Example/Repository" },
+    },
     stores,
     state,
     repository,
@@ -109,7 +79,6 @@ async function topicWorktree({ config, sessionKey, updateIdentifier }) {
     repositoryPath: config.paths.repository,
     worktreeRoot: config.paths.worktrees,
     name: names.worktreeName(sessionKey),
-    newTaskSuffix: names.changeSuffix(updateIdentifier),
   });
   const branch = `feat/agent-change-${names.changeSuffix(updateIdentifier)}`;
   await createBranch({ worktree, branch });
@@ -138,96 +107,6 @@ function interruptInstruction(store, updateIdentifier, sessionKey) {
   store.markUncertain(updateIdentifier, "uncertain");
 }
 
-function interruptRepair(
-  store,
-  sessionKey,
-  { updateIdentifier = 12, commitSha = failedCommit } = {},
-) {
-  const requested = store.requestRepair({
-    updateIdentifier,
-    sessionKey,
-    pullRequestNumber,
-    failureFingerprint: JSON.stringify(["Validate"]),
-    failedChecks: ["Validate"],
-    evidence: [],
-    commitSha,
-    maximumAttempts: 2,
-  });
-  store.queueRepair(requested.sequence);
-  store.claimNextRepair();
-  store.interruptRepairs();
-  return {
-    sequence: requested.sequence,
-    updateIdentifier,
-    failedCommit: commitSha,
-  };
-}
-
-// A `/preview` request the service wrote before the label, whose post a
-// restart could not confirm. The service no longer writes one, so it is seeded.
-function interruptPreview(
-  config,
-  updateIdentifier,
-  sessionKey,
-  commitSha,
-  createdAt = requestInstant,
-) {
-  seedUncertainPreviewRequest(
-    join(config.paths.state, "preview-request.sqlite"),
-    {
-      updateIdentifier,
-      sessionKey,
-      authorIdentifier: 42,
-      pullRequestNumber,
-      commitSha,
-      createdAt,
-    },
-  );
-}
-
-// A publication whose notice may or may not have reached the topic.
-function uncertainNotice(
-  store,
-  {
-    updateIdentifier = 31,
-    commitSha = "f".repeat(40),
-    result = "success",
-  } = {},
-) {
-  store.add({
-    updateIdentifier,
-    sessionKey: sessionKeyOne,
-    pullRequestNumber,
-    commitSha,
-  });
-  store.beginSend(updateIdentifier, result);
-  store.markUncertain(updateIdentifier);
-  return updateIdentifier;
-}
-
-// A finished CI notification of the pull request: resolving a repair must leave
-// it exactly as it was.
-function finishedWatch(store) {
-  store.add({
-    updateIdentifier: 12,
-    sessionKey: sessionKeyOne,
-    pullRequestNumber,
-    commitSha: "e".repeat(40),
-  });
-  store.beginSend(12, "success");
-  store.finishSend(12);
-}
-
-function fakeTelegram() {
-  const messages = [];
-  return {
-    messages,
-    async sendMessage({ chatIdentifier, messageThreadIdentifier, text }) {
-      messages.push({ chatIdentifier, messageThreadIdentifier, text });
-    },
-  };
-}
-
 // The store is kept open by the test; a second read-only connection reads the
 // columns no store accessor exposes.
 function readRow(databasePath, table, identifierColumn, identifier) {
@@ -239,6 +118,32 @@ function readRow(databasePath, table, identifierColumn, identifier) {
   } finally {
     database.close();
   }
+}
+
+// The pull request a first publication opened, on the branch of its worktree.
+// It records the labels the reconciliation adds.
+function publishedGithub(headRef, headSha, overrides = {}) {
+  const labelled = [];
+  let previewLabeled = overrides.previewLabeled ?? false;
+  return {
+    labelled,
+    async getPullRequest() {
+      return {
+        state: "open",
+        baseRef: "main",
+        headRepository: "example/repository",
+        previewRevoked: false,
+        headRef,
+        headSha,
+        ...overrides,
+        previewLabeled,
+      };
+    },
+    async addPreviewLabel({ number }) {
+      labelled.push(number);
+      previewLabeled = true;
+    },
+  };
 }
 
 function reconcile(config, stores, telegram, command) {
@@ -288,112 +193,6 @@ test("lists an uncertain instruction with its worktree and open pull request", a
   assert.doesNotMatch(JSON.stringify(facts), /synthetic private instruction/u);
 });
 
-test("lists an uncertain repair with its update, sequence and failed commit", async (context) => {
-  const { config, stores } = await fixture(context);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-  let readNumber = null;
-  const github = {
-    async getPullRequest({ number }) {
-      readNumber = number;
-      return { state: "open", headSha: publishedCommitSha };
-    },
-  };
-
-  const cases = await listUncertainCases({ config, stores, github });
-
-  assert.equal(cases.length, 1);
-  const [facts] = cases;
-  assert.equal(readNumber, pullRequestNumber);
-  assert.deepEqual(facts, {
-    kind: "repair",
-    update_identifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    session_key: sessionKeyOne,
-    created_at: facts.created_at,
-    pull_request_number: pullRequestNumber,
-    failed_commit: failedCommit,
-    pull_request: { state: "open", head_sha: publishedCommitSha },
-    github: "ok",
-  });
-});
-
-test("lists an uncertain preview when the service posted the comment after the request", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-  let requestedSince = null;
-  const github = {
-    async getAuthenticatedLogin() {
-      return "mountain-agent-bot";
-    },
-    async listIssueComments({ number, since }) {
-      assert.equal(number, pullRequestNumber);
-      requestedSince = since;
-      return [
-        { user: { login: "someone" }, body: "/preview" },
-        {
-          user: { login: "mountain-agent-bot" },
-          body: "/preview",
-          created_at: "2026-11-14T10:00:01Z",
-        },
-      ];
-    },
-  };
-
-  const [facts] = await listUncertainCases({ config, stores, github });
-
-  assert.equal(facts.kind, "preview");
-  assert.equal(facts.comment_found, true);
-  assert.equal(facts.github, "ok");
-  assert.equal(requestedSince, requestInstant);
-});
-
-test("ignores a preview comment created before the request and edited after it", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-  const github = {
-    async getAuthenticatedLogin() {
-      return "mountain-agent-bot";
-    },
-    async listIssueComments() {
-      return [
-        {
-          user: { login: "mountain-agent-bot" },
-          body: "/preview",
-          created_at: "2026-11-14T09:59:59Z",
-          updated_at: "2026-11-14T10:05:00Z",
-        },
-      ];
-    },
-  };
-
-  const [facts] = await listUncertainCases({ config, stores, github });
-
-  assert.equal(facts.comment_found, false);
-});
-
-test("ignores a preview comment created in the request's own second", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-  const github = {
-    async getAuthenticatedLogin() {
-      return "mountain-agent-bot";
-    },
-    async listIssueComments() {
-      return [
-        {
-          user: { login: "mountain-agent-bot" },
-          body: "/preview",
-          created_at: "2026-11-14T10:00:00Z",
-        },
-      ];
-    },
-  };
-
-  const [facts] = await listUncertainCases({ config, stores, github });
-
-  assert.equal(facts.comment_found, false);
-});
-
 test("marks a failed GitHub read and still lists the remaining cases", async (context) => {
   const { config, stores } = await fixture(context);
   await topicWorktree({
@@ -402,16 +201,12 @@ test("marks a failed GitHub read and still lists the remaining cases", async (co
     updateIdentifier: 11,
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  interruptRepair(stores.repairs, sessionKeyOne);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
+  uncertainMerge(stores.merges);
   const github = {
     async findOpenPullRequest() {
       throw new Error("synthetic GitHub failure");
     },
     async getPullRequest() {
-      throw new Error("synthetic GitHub failure");
-    },
-    async getAuthenticatedLogin() {
       throw new Error("synthetic GitHub failure");
     },
   };
@@ -422,27 +217,26 @@ test("marks a failed GitHub read and still lists the remaining cases", async (co
     cases.map((facts) => [facts.kind, facts.github]),
     [
       ["instruction", "unavailable"],
-      ["repair", "unavailable"],
-      ["preview", "unavailable"],
+      ["merge", undefined],
     ],
   );
   assert.notEqual(cases[0].worktree, null);
   assert.equal(cases[0].pull_request, null);
-  assert.equal(cases[1].pull_request, null);
-  assert.equal(cases[2].comment_found, null);
 });
 
-test("resolves a published instruction and records the confirmed head as published", async (context) => {
+test("restores what a normal publication leaves when reconciling it as published", async (context) => {
   const { config, stores } = await fixture(context);
-  const { worktree, commit } = await topicWorktree({
+  const { worktree, branch, commit } = await topicWorktree({
     config,
     sessionKey: sessionKeyOne,
     updateIdentifier: 11,
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const telegram = fakeTelegram();
+  const telegram = recordingTelegram();
+  const github = publishedGithub(branch, commit);
 
   const resolved = await reconcile(config, stores, telegram, {
+    github,
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.published,
@@ -454,15 +248,28 @@ test("resolves a published instruction and records the confirmed head as publish
   assert.equal(resolved.pullRequestNumber, 42);
   // The confirmed publication is followed again, so the topic receives its
   // notice before anything can resolve from the older one.
-  const [watch] = stores.repairs.pending();
+  const [watch] = stores.publications.pendingCiWatches();
   assert.equal(watch.update_identifier, 11);
   assert.equal(watch.session_key, sessionKeyOne);
   assert.equal(watch.pull_request_number, 42);
   assert.equal(watch.commit_sha, commit);
+  assert.deepEqual(github.labelled, [42]);
+  assert.deepEqual(stores.topicJobs.bindingOf(sessionKeyOne), {
+    branch,
+    pullRequestNumber: 42,
+  });
+  // The preview is followed, so its delivered notice lets `/merge` pin.
+  const [preview] = stores.publications.awaitingPreviews();
+  assert.equal(preview.update_identifier, 11);
+  assert.equal(preview.session_key, sessionKeyOne);
+  assert.equal(preview.author_identifier, 42);
+  assert.equal(preview.pull_request_number, 42);
+  assert.equal(preview.commit_sha, commit);
+  assert.equal(preview.merge_synchronization, 0);
   assert.equal(stores.instructions.status(11), "done");
   assert.equal(
     readRow(
-      join(config.paths.state, "admission.sqlite"),
+      join(config.paths.state, "agent.sqlite"),
       "instructions",
       "update_identifier",
       11,
@@ -470,43 +277,249 @@ test("resolves a published instruction and records the confirmed head as publish
     "reconciled_published",
   );
   assert.equal(publishedCommit(worktree), commit);
-  assert.equal(telegram.messages.length, 1);
+  assert.equal(telegram.sent.length, 1);
   assert.deepEqual(
     stores.instructions.traceEntries().map((entry) => entry.action),
     ["uncertain_reconciled"],
   );
 });
 
-test("keeps the instruction uncertain when the CI watch of the publication cannot be written", async (context) => {
+test("never labels again the pull request a topic is already bound to", async (context) => {
   const { config, stores } = await fixture(context);
+  const { branch, commit } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  stores.topicJobs.bind({
+    sessionKey: sessionKeyOne,
+    branch,
+    pullRequestNumber: 42,
+  });
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
+
+  // No GitHub client: a continuation reads and labels nothing.
+  await reconcile(config, stores, recordingTelegram(), {
+    kind: "instruction",
+    updateIdentifier: 11,
+    resolution: reconcileResolutions.published,
+    pullRequestNumber: 42,
+    commit,
+  });
+
+  assert.equal(stores.publications.awaitingPreviews().length, 1);
+});
+
+test("refuses another pull request for a bound topic before writing anything", async (context) => {
+  const { config, stores } = await fixture(context);
+  const { worktree, branch, commit } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  stores.topicJobs.bind({
+    sessionKey: sessionKeyOne,
+    branch,
+    pullRequestNumber: 42,
+  });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
 
   await assert.rejects(
-    reconcile(config, { ...stores, repairs: null }, fakeTelegram(), {
+    reconcile(config, stores, recordingTelegram(), {
       kind: "instruction",
       updateIdentifier: 11,
       resolution: reconcileResolutions.published,
-      commit: publishedCommitSha,
-      pullRequestNumber: 42,
+      pullRequestNumber: 43,
+      commit,
     }),
-    { message: /CI watch database is missing/u },
+    /bound to pull request #42, not #43/u,
   );
+
   assert.equal(stores.instructions.status(11), "uncertain");
+  assert.deepEqual(stores.publications.pendingCiWatches(), []);
+  assert.deepEqual(stores.publications.awaitingPreviews(), []);
+  assert.equal(publishedCommit(worktree), null);
+});
+
+for (const [name, overrides, message] of [
+  [
+    "comes from a fork",
+    { headRepository: "someone/repository" },
+    /configured repository/u,
+  ],
+  ["targets another base", { baseRef: "release" }, /does not target main/u],
+  ["is closed", { state: "closed" }, /is not open/u],
+  ["has its preview revoked", { previewRevoked: true }, /revoked/u],
+  ["has moved its head", { headSha: "f".repeat(40) }, /has moved/u],
+]) {
+  test(`neither labels nor binds a first publication that ${name}`, async (context) => {
+    const { config, stores } = await fixture(context);
+    const { branch, commit } = await topicWorktree({
+      config,
+      sessionKey: sessionKeyOne,
+      updateIdentifier: 11,
+    });
+    interruptInstruction(stores.instructions, 11, sessionKeyOne);
+    const github = publishedGithub(branch, commit, overrides);
+
+    await assert.rejects(
+      reconcile(config, stores, recordingTelegram(), {
+        github,
+        kind: "instruction",
+        updateIdentifier: 11,
+        resolution: reconcileResolutions.published,
+        pullRequestNumber: 42,
+        commit,
+      }),
+      message,
+    );
+
+    assert.deepEqual(github.labelled, []);
+    assert.equal(stores.topicJobs.bindingOf(sessionKeyOne), null);
+    assert.deepEqual(stores.publications.pendingCiWatches(), []);
+    assert.equal(stores.instructions.status(11), "uncertain");
+  });
+}
+
+test("keeps a first publication uncertain until its label and branch are confirmed", async (context) => {
+  const { config, stores } = await fixture(context);
+  const { branch, commit } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
+  const command = {
+    kind: "instruction",
+    updateIdentifier: 11,
+    resolution: reconcileResolutions.published,
+    pullRequestNumber: 42,
+    commit,
+  };
+
+  await assert.rejects(
+    reconcile(config, stores, recordingTelegram(), {
+      ...command,
+      github: publishedGithub("feat/agent-another-topic", commit),
+    }),
+    ReconcileCaseError,
+  );
+  await assert.rejects(
+    reconcile(config, stores, recordingTelegram(), {
+      ...command,
+      github: {
+        ...publishedGithub(branch, commit),
+        async addPreviewLabel() {
+          throw new Error("synthetic label failure");
+        },
+      },
+    }),
+    /synthetic label failure/u,
+  );
+
+  assert.equal(stores.instructions.status(11), "uncertain");
+  assert.equal(stores.topicJobs.bindingOf(sessionKeyOne), null);
+  assert.deepEqual(stores.publications.pendingCiWatches(), []);
+  assert.deepEqual(stores.publications.awaitingPreviews(), []);
+
+  const labelled = publishedGithub(branch, commit, { previewLabeled: true });
+  await reconcile(config, stores, recordingTelegram(), {
+    ...command,
+    github: labelled,
+  });
+  assert.deepEqual(labelled.labelled, []);
+  assert.equal(stores.instructions.status(11), "done");
+});
+
+test("restarts preview tracking after reconciling a synchronization push", async (context) => {
+  const { config, stores } = await fixture(context);
+  const { worktree, branch, commit } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
+  stores.instructions.recordTrace({
+    updateIdentifier: 11,
+    sessionKey: sessionKeyOne,
+    authorIdentifier: 555,
+    action: mergeSynchronizationRequestedAction,
+    detail: "#42 aaaaaaa",
+  });
+
+  await reconcile(config, stores, recordingTelegram(), {
+    github: publishedGithub(branch, commit),
+    kind: "instruction",
+    updateIdentifier: 11,
+    resolution: reconcileResolutions.published,
+    pullRequestNumber: 42,
+    commit,
+  });
+
+  assert.equal(publishedCommit(worktree), commit);
+  const [preview] = stores.publications.awaitingPreviews();
+  assert.equal(preview.commit_sha, commit);
+  assert.equal(preview.pull_request_number, 42);
+  assert.equal(preview.merge_synchronization, 1);
+  assert.equal(stores.publications.deliveredPreview(sessionKeyOne), undefined);
+});
+
+test("ends the older synchronization a reconciled publication replaced", async (context) => {
+  const { config, stores } = await fixture(context);
+  const { branch, commit } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  stores.publications.record({
+    updateIdentifier: 10,
+    sessionKey: sessionKeyOne,
+    authorIdentifier: 555,
+    pullRequestNumber: 42,
+    commitSha: "a".repeat(40),
+    mergeSynchronization: true,
+  });
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
+
+  await reconcile(config, stores, recordingTelegram(), {
+    github: publishedGithub(branch, commit),
+    kind: "instruction",
+    updateIdentifier: 11,
+    resolution: reconcileResolutions.published,
+    pullRequestNumber: 42,
+    commit,
+  });
+
+  assert.equal(stores.publications.previewState(10), "failed");
+  assert.deepEqual(
+    stores.publications.awaitingPreviews().map((row) => row.update_identifier),
+    [11],
+  );
+});
+
+test("keeps the instruction uncertain when the publication cannot be recorded", async (context) => {
+  const { config, stores } = await fixture(context);
+  const { branch } = await topicWorktree({
+    config,
+    sessionKey: sessionKeyOne,
+    updateIdentifier: 11,
+  });
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
 
   await assert.rejects(
     reconcile(
       config,
       {
         ...stores,
-        repairs: {
-          state: () => undefined,
-          add() {
+        publications: {
+          record() {
             throw new Error("state volume full");
           },
         },
       },
-      fakeTelegram(),
+      recordingTelegram(),
       {
+        github: publishedGithub(branch, publishedCommitSha),
         kind: "instruction",
         updateIdentifier: 11,
         resolution: reconcileResolutions.published,
@@ -522,18 +535,19 @@ test("keeps the instruction uncertain when the CI watch of the publication canno
 
 test("keeps the instruction uncertain when the publication marker cannot be written", async (context) => {
   const { config, stores } = await fixture(context);
-  const { worktree, commit } = await topicWorktree({
+  const { worktree, branch, commit } = await topicWorktree({
     config,
     sessionKey: sessionKeyOne,
     updateIdentifier: 11,
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const telegram = fakeTelegram();
+  const telegram = recordingTelegram();
   const marker = join(worktree.gitDirectory, "agent-published-head");
   mkdirSync(marker);
 
   await assert.rejects(
     reconcile(config, stores, telegram, {
+      github: publishedGithub(branch, commit),
       kind: "instruction",
       updateIdentifier: 11,
       resolution: reconcileResolutions.published,
@@ -542,12 +556,13 @@ test("keeps the instruction uncertain when the publication marker cannot be writ
     }),
   );
   assert.equal(stores.instructions.status(11), "uncertain");
-  assert.deepEqual(telegram.messages, []);
+  assert.deepEqual(telegram.sent, []);
   assert.deepEqual(stores.instructions.traceEntries(), []);
 
   rmdirSync(marker);
   assert.equal(publishedCommit(worktree), null);
   await reconcile(config, stores, telegram, {
+    github: publishedGithub(branch, commit),
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.published,
@@ -556,24 +571,25 @@ test("keeps the instruction uncertain when the publication marker cannot be writ
   });
   assert.equal(stores.instructions.status(11), "done");
   assert.equal(publishedCommit(worktree), commit);
-  // The retry reused the watch the first attempt wrote instead of failing.
+  // The retry reused the record the first attempt wrote instead of failing.
   assert.deepEqual(
-    stores.repairs.pending().map((row) => row.update_identifier),
+    stores.publications.pendingCiWatches().map((row) => row.update_identifier),
     [11],
   );
-  assert.equal(telegram.messages.length, 1);
+  assert.equal(telegram.sent.length, 1);
 });
 
 test("records no publication when the confirmed commit is not the worktree head", async (context) => {
   const { config, stores } = await fixture(context);
-  const { worktree, commit } = await topicWorktree({
+  const { worktree, branch, commit } = await topicWorktree({
     config,
     sessionKey: sessionKeyOne,
     updateIdentifier: 11,
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
 
-  await reconcile(config, stores, fakeTelegram(), {
+  await reconcile(config, stores, recordingTelegram(), {
+    github: publishedGithub(branch, publishedCommitSha),
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.published,
@@ -595,14 +611,14 @@ test("resolves a not published instruction and keeps the local work", async (con
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
 
-  await reconcile(config, stores, fakeTelegram(), {
+  await reconcile(config, stores, recordingTelegram(), {
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.notPublished,
   });
 
   const instruction = readRow(
-    join(config.paths.state, "admission.sqlite"),
+    join(config.paths.state, "agent.sqlite"),
     "instructions",
     "update_identifier",
     11,
@@ -617,8 +633,8 @@ test("resolves a not published instruction and keeps the local work", async (con
 test("keeps the instruction uncertain when its trace cannot be written", async (context) => {
   const { config, stores, state } = await fixture(context);
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const telegram = fakeTelegram();
-  const database = new DatabaseSync(join(state, "admission.sqlite"));
+  const telegram = recordingTelegram();
+  const database = new DatabaseSync(join(state, "agent.sqlite"));
   database.exec("DROP TABLE trace");
   database.close();
 
@@ -630,330 +646,144 @@ test("keeps the instruction uncertain when its trace cannot be written", async (
     }),
   );
   assert.equal(stores.instructions.status(11), "uncertain");
-  assert.deepEqual(telegram.messages, []);
+  assert.deepEqual(telegram.sent, []);
 });
 
-test("resolves a repair without changing its CI watch", async (context) => {
-  const { config, stores } = await fixture(context);
-  finishedWatch(stores.repairs);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-
-  await reconcile(config, stores, fakeTelegram(), {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
-    resolution: reconcileResolutions.published,
-    commit: publishedCommitSha,
-  });
-
-  const row = stores.repairs.repair(repair.sequence);
-  assert.equal(row.status, "done");
-  assert.equal(row.outcome, "reconciled_published");
-  assert.deepEqual(stores.repairs.pending(), []);
-  assert.equal(stores.repairs.uncertainRepairCount(), 0);
-  assert.equal(stores.repairs.state(12), "sent");
-  const reported = stores.repairs.lastReported(sessionKeyOne);
-  assert.equal(reported.pull_request_number, pullRequestNumber);
-  assert.equal(reported.commit_sha, "e".repeat(40));
-  assert.equal(reported.result, "success");
-});
-
-test("resolves a not published repair without changing its CI watch", async (context) => {
-  const { config, stores } = await fixture(context);
-  finishedWatch(stores.repairs);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-
-  await reconcile(config, stores, fakeTelegram(), {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
-    resolution: reconcileResolutions.notPublished,
-  });
-
-  const row = stores.repairs.repair(repair.sequence);
-  assert.equal(row.status, "done");
-  assert.equal(row.outcome, "reconciled_not_published");
-  assert.equal(stores.repairs.state(12), "sent");
-  const reported = stores.repairs.lastReported(sessionKeyOne);
-  assert.equal(reported.pull_request_number, pullRequestNumber);
-  assert.equal(reported.commit_sha, "e".repeat(40));
-  assert.equal(reported.result, "success");
-});
-
-test("refuses an older repair command when a later repair reuses its sequence", async (context) => {
-  const { config, stores } = await fixture(context);
-  const first = interruptRepair(stores.repairs, sessionKeyOne);
-  const telegram = fakeTelegram();
-  await reconcile(config, stores, telegram, {
-    kind: "repair",
-    updateIdentifier: first.updateIdentifier,
-    sequence: first.sequence,
-    failedCommit: first.failedCommit,
-    resolution: reconcileResolutions.notPublished,
-  });
-
-  stores.repairs.resetRepairs(pullRequestNumber);
-  const second = interruptRepair(stores.repairs, sessionKeyOne, {
+function uncertainMerge(store, updateIdentifier = 60) {
+  store.begin({
+    updateIdentifier,
+    sessionKey: sessionKeyOne,
+    authorIdentifier: 42,
+    pullRequestNumber,
     commitSha: "d".repeat(40),
   });
-  assert.equal(second.sequence, first.sequence);
-  assert.equal(second.failedCommit, "d".repeat(40));
+  store.markUncertain(updateIdentifier);
+  return updateIdentifier;
+}
 
-  await assert.rejects(
-    reconcile(config, stores, telegram, {
-      kind: "repair",
-      updateIdentifier: first.updateIdentifier,
-      sequence: first.sequence,
-      failedCommit: first.failedCommit,
-      resolution: reconcileResolutions.notPublished,
-    }),
-    ReconcileCaseError,
-  );
-  assert.equal(stores.repairs.repair(second.sequence).status, "uncertain");
-  assert.equal(telegram.messages.length, 1);
-});
-
-test("changes nothing when a repair has no trace database", async (context) => {
-  const { config, stores } = await fixture(context);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-
-  await assert.rejects(
-    reconcile(config, { ...stores, instructions: null }, fakeTelegram(), {
-      kind: "repair",
-      updateIdentifier: repair.updateIdentifier,
-      sequence: repair.sequence,
-      failedCommit: repair.failedCommit,
-      resolution: reconcileResolutions.notPublished,
-    }),
-    { message: /trace database is missing/u },
-  );
-  assert.equal(stores.repairs.repair(repair.sequence).status, "uncertain");
-});
-
-test("traces a repair transition that another writer won", async (context) => {
-  const { config, stores } = await fixture(context);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-  const warnings = [];
-  const racingRepairs = {
-    uncertainRepairs: () => stores.repairs.uncertainRepairs(),
-    resolveUncertainRepair: () => null,
-  };
-
-  await assert.rejects(
-    reconcile(config, { ...stores, repairs: racingRepairs }, fakeTelegram(), {
-      kind: "repair",
-      updateIdentifier: repair.updateIdentifier,
-      sequence: repair.sequence,
-      failedCommit: repair.failedCommit,
-      resolution: reconcileResolutions.notPublished,
-      warn: (message) => warnings.push(message),
-    }),
-    ReconcileCaseError,
-  );
-  assert.deepEqual(
-    stores.instructions.traceEntries().map((entry) => entry.action),
-    ["uncertain_reconciled", "uncertain_reconcile_failed"],
-  );
-  assert.equal(stores.repairs.repair(repair.sequence).status, "uncertain");
-});
-
-test("keeps waiting for the publisher when the preview comment exists", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit, reconcileInstant);
-
-  await reconcile(config, stores, fakeTelegram(), {
-    kind: "preview",
-    updateIdentifier: 21,
-    resolution: reconcileResolutions.commented,
-  });
-
-  const request = readRow(
-    join(config.paths.state, "preview-request.sqlite"),
-    "preview_requests",
-    "update_identifier",
-    21,
-  );
-  assert.equal(request.state, previewStates.awaiting);
-  assert.equal(request.commented_at, reconcileInstant);
-  assert.equal(stores.previews.awaiting().length, 1);
-});
-
-test("ends the preview request when the comment does not exist", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-
-  await reconcile(config, stores, fakeTelegram(), {
-    kind: "preview",
-    updateIdentifier: 21,
-    resolution: reconcileResolutions.notCommented,
-  });
-
-  assert.equal(stores.previews.state(21), previewStates.failed);
-  assert.deepEqual(stores.previews.awaiting(), []);
-});
-
-test("changes nothing when a preview has no trace database", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-
-  await assert.rejects(
-    reconcile(config, { ...stores, instructions: null }, fakeTelegram(), {
-      kind: "preview",
-      updateIdentifier: 21,
-      resolution: reconcileResolutions.notCommented,
-    }),
-    { message: /trace database is missing/u },
-  );
-  assert.equal(stores.previews.state(21), previewStates.uncertain);
-});
-
-test("traces a preview transition that another writer won", async (context) => {
-  const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-  const racingPreviews = {
-    uncertain: () => stores.previews.uncertain(),
-    resolveUncertainNotCommented: () => null,
-  };
-
-  await assert.rejects(
-    reconcile(config, { ...stores, previews: racingPreviews }, fakeTelegram(), {
-      kind: "preview",
-      updateIdentifier: 21,
-      resolution: reconcileResolutions.notCommented,
-    }),
-    ReconcileCaseError,
-  );
-  assert.deepEqual(
-    stores.instructions.traceEntries().map((entry) => entry.action),
-    ["uncertain_reconciled", "uncertain_reconcile_failed"],
-  );
-  assert.equal(stores.previews.state(21), previewStates.uncertain);
-});
-
-test("lists an unknown CI notice with what it reported", async (context) => {
-  const { config, stores } = await fixture(context);
-  const updateIdentifier = uncertainNotice(stores.repairs);
-
-  const cases = await listUncertainCases({
-    config,
-    stores,
-    github: {
-      async getPullRequest() {
-        assert.fail("a notice needs no GitHub read");
-      },
+function githubWith(pullRequest) {
+  return {
+    async getPullRequest() {
+      return pullRequest;
     },
-  });
+  };
+}
 
-  assert.equal(cases.length, 1);
-  const [facts] = cases;
+test("lists an uncertain merge", async (context) => {
+  const { config, stores } = await fixture(context);
+  const updateIdentifier = uncertainMerge(stores.merges);
+
+  const [facts] = await listUncertainCases({ config, stores, github: {} });
+
   assert.deepEqual(facts, {
-    kind: "notice",
+    kind: "merge",
     update_identifier: updateIdentifier,
     session_key: sessionKeyOne,
     created_at: facts.created_at,
     pull_request_number: pullRequestNumber,
-    commit: "f".repeat(40),
-    result: "success",
+    commit: "d".repeat(40),
   });
 });
 
-test("closes a delivered notice without telling the topic again", async (context) => {
+test("closes an uncertain merge as merged when GitHub shows it merged", async (context) => {
   const { config, stores } = await fixture(context);
-  const updateIdentifier = uncertainNotice(stores.repairs);
-  const telegram = fakeTelegram();
+  const updateIdentifier = uncertainMerge(stores.merges);
+  const telegram = recordingTelegram();
 
-  await reconcile(config, stores, telegram, {
-    kind: "notice",
+  await resolveUncertainCase({
+    config,
+    stores,
+    telegram,
+    github: githubWith({
+      merged: true,
+      headSha: "d".repeat(40),
+      mergeCommitSha: "e".repeat(40),
+    }),
+    kind: "merge",
     updateIdentifier,
-    resolution: reconcileResolutions.delivered,
+    resolution: reconcileResolutions.merged,
   });
 
-  assert.equal(stores.repairs.state(updateIdentifier), "sent");
-  assert.equal(stores.repairs.lastReported(sessionKeyOne).result, "success");
-  assert.deepEqual(stores.repairs.pending(), []);
-  // The topic already received the notice: the command sends nothing.
-  assert.deepEqual(telegram.messages, []);
+  assert.equal(stores.merges.state(updateIdentifier), "merged");
+  assert.deepEqual(stores.merges.uncertain(), []);
+  assert.deepEqual(telegram.sent, []);
   const trace = stores.instructions
     .traceEntries()
     .find((entry) => entry.action === "uncertain_reconciled");
-  assert.equal(trace.detail, `notice delivered #${pullRequestNumber} fffffff`);
-  assert.equal(trace.session_key, sessionKeyOne);
+  assert.equal(trace.detail, `merge merged #${pullRequestNumber} ddddddd`);
 });
 
-test("queues an unknown notice for the ordinary worker on request", async (context) => {
+test("closes an uncertain merge as not merged when GitHub shows it unmerged", async (context) => {
   const { config, stores } = await fixture(context);
-  const updateIdentifier = uncertainNotice(stores.repairs);
-  const telegram = fakeTelegram();
+  const updateIdentifier = uncertainMerge(stores.merges);
 
-  await reconcile(config, stores, telegram, {
-    kind: "notice",
+  await resolveUncertainCase({
+    config,
+    stores,
+    telegram: recordingTelegram(),
+    github: githubWith({ merged: false, state: "open" }),
+    kind: "merge",
     updateIdentifier,
-    resolution: reconcileResolutions.resend,
+    resolution: reconcileResolutions.notMerged,
   });
 
-  // The decision only returns the notice to the pending queue: the worker
-  // sends it, not the command.
-  assert.equal(stores.repairs.state(updateIdentifier), "pending");
-  assert.deepEqual(
-    stores.repairs.pending().map((row) => row.update_identifier),
-    [updateIdentifier],
-  );
-  assert.deepEqual(telegram.messages, []);
-  assert.deepEqual(
-    stores.instructions.traceEntries().map((entry) => entry.action),
-    ["uncertain_reconciled"],
-  );
+  assert.equal(stores.merges.state(updateIdentifier), "not_merged");
+  assert.deepEqual(stores.merges.uncertain(), []);
 });
 
-test("changes nothing when a notice has no trace database", async (context) => {
+test("refuses an uncertain merge resolution that GitHub contradicts", async (context) => {
   const { config, stores } = await fixture(context);
-  const updateIdentifier = uncertainNotice(stores.repairs);
+  const updateIdentifier = uncertainMerge(stores.merges);
 
   await assert.rejects(
-    reconcile(config, { ...stores, instructions: null }, fakeTelegram(), {
-      kind: "notice",
+    resolveUncertainCase({
+      config,
+      stores,
+      telegram: recordingTelegram(),
+      github: githubWith({
+        merged: true,
+        headSha: "d".repeat(40),
+        mergeCommitSha: "e".repeat(40),
+      }),
+      kind: "merge",
       updateIdentifier,
-      resolution: reconcileResolutions.delivered,
+      resolution: reconcileResolutions.notMerged,
     }),
-    { message: /trace database is missing/u },
-  );
-  assert.equal(stores.repairs.state(updateIdentifier), "uncertain");
-});
-
-test("refuses a notice that is no longer uncertain", async (context) => {
-  const { config, stores } = await fixture(context);
-  const updateIdentifier = uncertainNotice(stores.repairs);
-  const telegram = fakeTelegram();
-  const command = {
-    kind: "notice",
-    updateIdentifier,
-    resolution: reconcileResolutions.delivered,
-  };
-
-  await reconcile(config, stores, telegram, command);
-
-  await assert.rejects(
-    reconcile(config, stores, telegram, command),
     ReconcileCaseError,
   );
-  assert.equal(stores.repairs.state(updateIdentifier), "sent");
-  assert.deepEqual(
-    stores.instructions.traceEntries().map((entry) => entry.action),
-    ["uncertain_reconciled"],
+  assert.equal(stores.merges.state(updateIdentifier), "uncertain");
+});
+
+test("refuses an uncertain merge whose pull request merged another head", async (context) => {
+  const { config, stores } = await fixture(context);
+  const updateIdentifier = uncertainMerge(stores.merges);
+
+  await assert.rejects(
+    resolveUncertainCase({
+      config,
+      stores,
+      telegram: recordingTelegram(),
+      github: githubWith({
+        merged: true,
+        headSha: "a".repeat(40),
+        mergeCommitSha: "e".repeat(40),
+      }),
+      kind: "merge",
+      updateIdentifier,
+      resolution: reconcileResolutions.merged,
+    }),
+    /different head/u,
   );
+  assert.equal(stores.merges.state(updateIdentifier), "uncertain");
 });
 
 test("refuses a case that is no longer uncertain", async (context) => {
   const { config, stores } = await fixture(context);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-  const telegram = fakeTelegram();
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
+  const telegram = recordingTelegram();
   const command = {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
+    kind: "instruction",
+    updateIdentifier: 11,
     resolution: reconcileResolutions.notPublished,
   };
 
@@ -963,7 +793,7 @@ test("refuses a case that is no longer uncertain", async (context) => {
     reconcile(config, stores, telegram, command),
     ReconcileCaseError,
   );
-  assert.equal(telegram.messages.length, 1);
+  assert.equal(telegram.sent.length, 1);
   assert.deepEqual(
     stores.instructions.traceEntries().map((entry) => entry.action),
     ["uncertain_reconciled"],
@@ -972,34 +802,27 @@ test("refuses a case that is no longer uncertain", async (context) => {
 
 test("traces each resolution without the instruction text and notifies once per topic", async (context) => {
   const { config, stores } = await fixture(context);
-  const { commit } = await topicWorktree({
+  const { branch, commit } = await topicWorktree({
     config,
     sessionKey: sessionKeyOne,
     updateIdentifier: 11,
   });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const repair = interruptRepair(stores.repairs, sessionKeyTwo);
-  interruptPreview(config, 21, sessionKeyThree, failedCommit);
-  const telegram = fakeTelegram();
+  const telegram = recordingTelegram();
 
   await reconcile(config, stores, telegram, {
+    github: publishedGithub(branch, commit),
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.published,
     commit,
     pullRequestNumber: 42,
   });
+  interruptInstruction(stores.instructions, 12, sessionKeyTwo);
   await reconcile(config, stores, telegram, {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
+    kind: "instruction",
+    updateIdentifier: 12,
     resolution: reconcileResolutions.notPublished,
-  });
-  await reconcile(config, stores, telegram, {
-    kind: "preview",
-    updateIdentifier: 21,
-    resolution: reconcileResolutions.commented,
   });
 
   const reconciled = stores.instructions
@@ -1009,45 +832,40 @@ test("traces each resolution without the instruction text and notifies once per 
     reconciled.map((entry) => entry.detail),
     [
       `instruction published #${pullRequestNumber} ${commit.slice(0, 7)}`,
-      `repair not_published #${pullRequestNumber} ${failedCommit.slice(0, 7)}`,
-      `preview commented #${pullRequestNumber} ${failedCommit.slice(0, 7)}`,
+      "instruction not_published",
     ],
   );
   assert.deepEqual(
     reconciled.map((entry) => entry.session_key),
-    [sessionKeyOne, sessionKeyTwo, sessionKeyThree],
+    [sessionKeyOne, sessionKeyTwo],
   );
   for (const entry of stores.instructions.traceEntries()) {
     assert.doesNotMatch(entry.detail ?? "", /synthetic private instruction/u);
     assert.equal(entry.author_identifier, null);
   }
   assert.deepEqual(
-    telegram.messages.map((message) => [
+    telegram.sent.map((message) => [
       message.chatIdentifier,
       message.messageThreadIdentifier,
     ]),
     [
       [-1001234567890, 7],
       [-1001234567890, 8],
-      [-1001234567890, 9],
     ],
   );
-  for (const message of telegram.messages) {
+  for (const message of telegram.sent) {
     assert.match(
       message.text,
       /^Ja està resolt el que havia quedat a mitges:/u,
     );
     assert.doesNotMatch(message.text, /comentari publicat|GitHub/u);
   }
-  assert.equal(
-    new Set(telegram.messages.map((message) => message.text)).size,
-    3,
-  );
+  assert.equal(new Set(telegram.sent.map((message) => message.text)).size, 2);
 });
 
 test("keeps the resolution and traces the failure when the notice cannot be sent", async (context) => {
   const { config, stores } = await fixture(context);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
   const warnings = [];
   const telegram = {
     async sendMessage() {
@@ -1056,16 +874,14 @@ test("keeps the resolution and traces the failure when the notice cannot be sent
   };
 
   const resolved = await reconcile(config, stores, telegram, {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
+    kind: "instruction",
+    updateIdentifier: 11,
     resolution: reconcileResolutions.notPublished,
     warn: (message) => warnings.push(message),
   });
 
-  assert.equal(resolved.updateIdentifier, repair.updateIdentifier);
-  assert.equal(stores.repairs.repair(repair.sequence).status, "done");
+  assert.equal(resolved.updateIdentifier, 11);
+  assert.deepEqual(stores.instructions.uncertain(), []);
   assert.equal(warnings.length, 1);
   assert.deepEqual(
     stores.instructions
@@ -1078,75 +894,33 @@ test("keeps the resolution and traces the failure when the notice cannot be sent
 
 test("refuses a resolution that does not belong to the case kind", async (context) => {
   const { config, stores } = await fixture(context);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
+  interruptInstruction(stores.instructions, 11, sessionKeyOne);
 
   await assert.rejects(
-    reconcile(config, stores, fakeTelegram(), {
-      kind: "preview",
-      updateIdentifier: 21,
-      resolution: reconcileResolutions.published,
-      commit: publishedCommitSha,
+    reconcile(config, stores, recordingTelegram(), {
+      kind: "instruction",
+      updateIdentifier: 11,
+      resolution: reconcileResolutions.merged,
     }),
     ReconcileCaseError,
   );
-  assert.equal(stores.previews.state(21), previewStates.uncertain);
+  assert.equal(stores.instructions.uncertain().length, 1);
 });
 
 test("the service startup check no longer refuses once every case is resolved", async (context) => {
   const { config, stores } = await fixture(context);
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-  interruptPreview(config, 21, sessionKeyOne, failedCommit);
-  const telegram = fakeTelegram();
+  const telegram = recordingTelegram();
 
   await reconcile(config, stores, telegram, {
     kind: "instruction",
     updateIdentifier: 11,
     resolution: reconcileResolutions.notPublished,
   });
-  await reconcile(config, stores, telegram, {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
-    resolution: reconcileResolutions.notPublished,
-  });
-  await reconcile(config, stores, telegram, {
-    kind: "preview",
-    updateIdentifier: 21,
-    resolution: reconcileResolutions.notCommented,
-  });
 
   // The counts the startup check reads, after its own recovery step.
   assert.equal(stores.instructions.recover(), 0);
-  assert.equal(stores.repairs.uncertainRepairCount(), 0);
-  assert.equal(stores.previews.uncertainCount(), 0);
   assert.deepEqual(stores.instructions.uncertain(), []);
-  assert.deepEqual(stores.repairs.uncertainRepairs(), []);
-  assert.deepEqual(stores.previews.uncertain(), []);
-});
-
-test("marks the published commit of a repair in the topic worktree", async (context) => {
-  const { config, stores } = await fixture(context);
-  const { worktree, commit } = await topicWorktree({
-    config,
-    sessionKey: sessionKeyOne,
-    updateIdentifier: 12,
-  });
-  const repair = interruptRepair(stores.repairs, sessionKeyOne);
-
-  await reconcile(config, stores, fakeTelegram(), {
-    kind: "repair",
-    updateIdentifier: repair.updateIdentifier,
-    sequence: repair.sequence,
-    failedCommit: repair.failedCommit,
-    resolution: reconcileResolutions.published,
-    commit,
-  });
-
-  assert.equal(stores.repairs.repair(repair.sequence).status, "done");
-  // The same commit is never published twice: the worktree keeps the marker.
-  assert.equal(publishedCommit(worktree), commit);
 });
 
 test("lists every case when one worktree cannot be read", async (context) => {
@@ -1159,13 +933,10 @@ test("lists every case when one worktree cannot be read", async (context) => {
   // A damaged worktree: its Git directory is gone.
   rmSync(join(broken.worktree.path, ".git"), { recursive: true, force: true });
   interruptInstruction(stores.instructions, 11, sessionKeyOne);
-  const repair = interruptRepair(stores.repairs, sessionKeyTwo);
+  uncertainMerge(stores.merges);
   const github = {
     async findOpenPullRequest() {
       return null;
-    },
-    async getPullRequest() {
-      return { state: "open", headSha: publishedCommitSha };
     },
   };
 
@@ -1175,7 +946,5 @@ test("lists every case when one worktree cannot be read", async (context) => {
   const brokenCase = cases.find((entry) => entry.kind === "instruction");
   assert.ok(brokenCase.worktree_error !== null);
   assert.equal(brokenCase.worktree, null);
-  const repairCase = cases.find((entry) => entry.kind === "repair");
-  assert.equal(repairCase.sequence, repair.sequence);
-  assert.equal(repairCase.github, "ok");
+  assert.ok(cases.some((entry) => entry.kind === "merge"));
 });

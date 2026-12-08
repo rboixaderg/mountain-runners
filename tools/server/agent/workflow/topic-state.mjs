@@ -3,7 +3,6 @@
 
 import { mergeStates } from "../repository/merge-request-store.mjs";
 import { pullRequestReviewUrl } from "../policy/development.mjs";
-import { ciResults } from "./ci-watch.mjs";
 import {
   confirmPullRequestUnchanged,
   readLivePullRequest,
@@ -20,44 +19,6 @@ const mergeDescriptions = {
 
 function describeState(descriptions, state) {
   return descriptions[state] ?? `reported as ${state}`;
-}
-
-/**
- * The pull request the topic published last and still owns, read from the CI
- * watches, or null. Without those watches the service knows none.
- *
- * `includeEnded` keeps a closed or merged pull request in the answer: the state
- * block still describes the change the topic last worked on. The classifier
- * asks for the open view instead, so it never receives a pull request that can
- * no longer be continued as the topic's active one.
- */
-export function createTopicPullRequestFinder(
-  ciWatches,
-  { includeEnded = true, mergeRequests = null } = {},
-) {
-  return function findTopicPullRequest(sessionKey) {
-    const publications = ciWatches.latestPublications();
-    const owned = publications.find(
-      (publication) =>
-        publication.session_key === sessionKey && publication.is_owner_latest,
-    );
-    if (owned === undefined) {
-      return null;
-    }
-    if (includeEnded) {
-      return owned.pull_request_number;
-    }
-    if (owned.delivered_result === ciResults.pullRequestClosed) {
-      return null;
-    }
-    const merge = mergeRequests?.latest({
-      sessionKey,
-      pullRequestNumber: owned.pull_request_number,
-    });
-    return merge?.state === mergeStates.merged
-      ? null
-      : owned.pull_request_number;
-  };
 }
 
 /**
@@ -91,9 +52,8 @@ function previewOf(pullRequest, comments, pullRequestNumber) {
 }
 
 export function createLiveTopicStateReader({
-  ciWatches,
+  publications,
   mergeRequests,
-  findTopicPullRequest,
   repositoryName,
   github,
   requiredChecks,
@@ -103,11 +63,12 @@ export function createLiveTopicStateReader({
     sessionKey,
     { continuedPullRequestNumber = null, signal } = {},
   ) {
+    // A closed or merged pull request stays in the answer: the state block still
+    // describes the change the topic last worked on.
     const number =
-      continuedPullRequestNumber ?? findTopicPullRequest(sessionKey);
+      continuedPullRequestNumber ??
+      publications.topicPullRequestNumber(sessionKey);
     if (number === null) return { liveState: { noPullRequest: true } };
-    const source =
-      ciWatches.latestPublication(number)?.session_key ?? sessionKey;
     try {
       const live = await readLivePullRequest({
         github,
@@ -121,7 +82,7 @@ export function createLiveTopicStateReader({
       const confirmed = await github.getPullRequest({ number, signal });
       confirmPullRequestUnchanged(live.pullRequest, confirmed);
       const merge = mergeRequests.latest({
-        sessionKey: source,
+        sessionKey,
         pullRequestNumber: number,
       });
       return {
@@ -131,10 +92,9 @@ export function createLiveTopicStateReader({
             pullRequestNumber: number,
           }),
           state: confirmed.merged ? "merged" : confirmed.state,
-          fromAnotherTopic: source !== sessionKey,
           head: confirmed.headSha,
           checks: live.classification.state,
-          hasUnreportedWork: ciWatches.hasUnreportedWork(source),
+          hasUnreportedWork: publications.hasUnreportedWork(sessionKey),
           merge:
             merge === undefined
               ? null

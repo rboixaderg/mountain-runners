@@ -11,7 +11,7 @@ import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildPiArguments, runPiPrompt } from "../../src/pi/rpc.mjs";
+import { runPiPrompt } from "../../src/pi/rpc.mjs";
 
 function fixture(context) {
   const directory = mkdtempSync(join(tmpdir(), "telegram-pi-pi-"));
@@ -217,8 +217,42 @@ test("rejects a refused prompt without waiting for the still-running RPC process
   );
 });
 
-test("denies tools and resources unless the caller explicitly selects them", () => {
-  const argumentsList = buildPiArguments({ model: "example/model" });
+test("fails the turn when Pi refuses another command before the prompt response", async (context) => {
+  const directory = fixture(context);
+  const { executable } = fakePi(context, {
+    script: `process.stdin.resume(); process.stdout.write(JSON.stringify({type:"response",command:"parse",success:false,error:"Synthetic parse failure"})+"\\n");`,
+  });
+  await assert.rejects(
+    runPiPrompt({
+      ...optionsFor(executable),
+      cwd: directory.worktreePath,
+      profileDirectory: directory.profile,
+      message: "question",
+    }),
+    /Pi rejected the parse: Synthetic parse failure/u,
+  );
+});
+
+/** The arguments Pi would be launched with; nothing is started. */
+async function launchArguments(options) {
+  let launched;
+  await assert.rejects(
+    runPiPrompt({
+      ...options,
+      profileDirectory: "/synthetic/profile",
+      message: "question",
+      spawnImpl: (_command, argumentsList) => {
+        launched = argumentsList;
+        throw new Error("synthetic launch");
+      },
+    }),
+    /synthetic launch/u,
+  );
+  return launched;
+}
+
+test("denies tools and resources unless the caller explicitly selects them", async () => {
+  const argumentsList = await launchArguments({ model: "example/model" });
   for (const flag of [
     "--no-tools",
     "--no-extensions",
@@ -231,22 +265,20 @@ test("denies tools and resources unless the caller explicitly selects them", () 
     assert.equal(argumentsList.includes(flag), true, flag);
   }
   for (const tool of ["+bash", "*", "read,bash"]) {
-    assert.throws(
-      () => buildPiArguments({ model: "example/model", tools: [tool] }),
+    await assert.rejects(
+      launchArguments({ model: "example/model", tools: [tool] }),
       /explicit names/u,
     );
   }
-  assert.throws(
-    () =>
-      buildPiArguments({
-        model: "example/model",
-        extensions: ["./untrusted.ts"],
-      }),
+  await assert.rejects(
+    launchArguments({
+      model: "example/model",
+      extensions: ["./untrusted.ts"],
+    }),
     /absolute/u,
   );
-  assert.throws(
-    () =>
-      buildPiArguments({ model: "example/model", sessionIdentifier: "topic7" }),
+  await assert.rejects(
+    launchArguments({ model: "example/model", sessionIdentifier: "topic7" }),
     /sessionDirectory/u,
   );
 });
@@ -288,15 +320,90 @@ process.stdout.write(JSON.stringify({type:"agent_settled",aborted:false})+"\\n")
   );
 });
 
-for (const stream of ["stdout", "stderr", "combined"]) {
-  test(`stops Pi and cleans up when ${stream} exceeds the output budget`, async (context) => {
+test("allows multi-step JSONL streams above 1 MiB within the 16 MiB turn budget", async (context) => {
+  const directory = fixture(context);
+  const { executable } = fakePi(context, {
+    script: `
+const payload = "x".repeat(64 * 1024);
+for (let index = 0; index < 32; index += 1) {
+  process.stdout.write(JSON.stringify({ type: "message_update", delta: payload }) + "\\n");
+}
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Canvi completat." }] } }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
+`,
+  });
+  const result = await runPiPrompt({
+    ...optionsFor(executable),
+    profileDirectory: directory.profile,
+    cwd: directory.worktreePath,
+    message: "question",
+  });
+  assert.equal(result.text, "Canvi completat.");
+});
+
+test("never fails a turn on the echo of the largest prompt images", async (context) => {
+  const directory = fixture(context);
+  // The consumer's whole prompt image budget (8 MiB of bytes), in base64.
+  const data = Buffer.alloc(8 * 1024 * 1024).toString("base64");
+  const { executable } = fakePi(context, {
+    script: `
+let input = "";
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+  if (!input.endsWith("\\n")) return;
+  const prompt = JSON.parse(input);
+  const user = { role: "user", content: [{ type: "text", text: prompt.message }, ...prompt.images] };
+  const toolResult = { role: "toolResult", content: prompt.images };
+  const answer = { role: "assistant", content: [{ type: "text", text: "Imatge rebuda." }] };
+  for (const record of [
+    { type: "message_start", message: user },
+    { type: "message_end", message: user },
+    { type: "tool_execution_end", result: toolResult },
+    { type: "message_start", message: toolResult },
+    { type: "message_end", message: toolResult },
+    { type: "turn_end", message: answer, toolResults: [toolResult] },
+    { type: "message_end", message: answer },
+    { type: "agent_end", messages: [user, toolResult, answer], willRetry: false },
+    { type: "agent_settled", aborted: false },
+  ]) process.stdout.write(JSON.stringify(record) + "\\n");
+});
+`,
+  });
+  const result = await runPiPrompt({
+    ...optionsFor(executable),
+    profileDirectory: directory.profile,
+    cwd: directory.worktreePath,
+    message: "question",
+    images: [{ type: "image", data, mimeType: "image/png" }],
+  });
+  assert.equal(result.text, "Imatge rebuda.");
+});
+
+for (const scenario of [
+  {
+    name: "stdout line",
+    script:
+      "process.stdout.write('x'.repeat(3*1024*1024));setInterval(()=>{},1000);",
+  },
+  {
+    name: "stderr",
+    script:
+      "process.stderr.write('x'.repeat(2*1024*1024));setInterval(()=>{},1000);",
+  },
+  {
+    name: "combined stream",
+    script:
+      "const line = JSON.stringify({type:'message_update',delta:'x'.repeat(256*1024)}) + '\\n'; for (let index = 0; index < 66; index += 1) process.stdout.write(line); setInterval(()=>{},1000);",
+  },
+  {
+    name: "assistant text",
+    script:
+      "const chunk = 'x'.repeat(400*1024); for (let index = 0; index < 3; index += 1) process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:chunk}]}}) + '\\n'); process.stdout.write(JSON.stringify({type:'agent_settled',aborted:false}) + '\\n'); setInterval(()=>{},1000);",
+  },
+]) {
+  test(`stops Pi and cleans up when ${scenario.name} exceeds the output budget`, async (context) => {
     const directory = fixture(context);
-    const { executable } = fakePi(context, {
-      script:
-        stream === "combined"
-          ? "process.stdout.write('x'.repeat(600*1024));process.stderr.write('y'.repeat(600*1024));setInterval(()=>{},1000);"
-          : `process.${stream}.write('x'.repeat(2*1024*1024));setInterval(()=>{},1000);`,
-    });
+    const { executable } = fakePi(context, { script: scenario.script });
     let cleanups = 0;
     await assert.rejects(
       runPiPrompt({
@@ -308,11 +415,32 @@ for (const stream of ["stdout", "stderr", "combined"]) {
           cleanups += 1;
         },
       }),
-      /output limit/u,
+      {
+        name: "PiRunError",
+        diagnostics: { reason: "output_limit" },
+        message: /output limit/u,
+      },
     );
     assert.equal(cleanups, 1);
   });
 }
+
+test("reports the exit code when Pi exits without settling", async (context) => {
+  const directory = fixture(context);
+  const { executable } = fakePi(context, { script: "process.exitCode = 7;" });
+  await assert.rejects(
+    runPiPrompt({
+      ...optionsFor(executable),
+      profileDirectory: directory.profile,
+      cwd: directory.worktreePath,
+      message: "question",
+    }),
+    {
+      name: "PiRunError",
+      diagnostics: { reason: "premature_exit", exitCode: 7, signal: null },
+    },
+  );
+});
 
 test("never reports a sent prompt for an unavailable Pi executable", async (context) => {
   const directory = fixture(context);

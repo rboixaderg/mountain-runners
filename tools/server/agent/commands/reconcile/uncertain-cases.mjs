@@ -1,21 +1,20 @@
 // Operator reconciliation of unknown external results (T8.5).
 //
-// An interrupted instruction, automatic repair, `/preview` post or CI notice
-// leaves the service unable to start or to trust its own state, because the
-// external effect may or may not have happened. A person with root access reads
-// the real state here and closes the case with an explicit decision. Nothing is
-// executed again and nothing is pushed, commented or merged: the only writes are
-// the durable store, the published-head mark of an instruction whose head is
-// confirmed and the private trace.
+// An interrupted instruction or merge leaves the service unable to trust its own
+// state, because the external effect may or may not have happened. A person with
+// root access reads the real state here and closes the case with an explicit
+// decision. Nothing is executed again and nothing is pushed, commented or merged:
+// the only writes are the durable stores, the published-head mark of an
+// instruction whose head is confirmed, the missing `preview` label of the pull
+// request that instruction opened and the private trace.
 //
-// A resolution is never kept without its trace. The instruction transition and
-// its trace share the admission database, so they are one transaction. A repair,
-// a preview or a notice lives in another database: the trace is written first
-// and a failure changes nothing.
+// A resolution is never kept without its trace. The admission queue writes the
+// instruction transition and its trace in one transaction. A merge is closed by
+// another store: the trace is written first and a failure changes nothing.
 
 import { parseSessionKey } from "telegram-pi-bridge/sessions";
 import {
-  previewCommand,
+  mergeSynchronizationRequestedAction,
   reconcileReports,
   reconcileResolutions,
   shortCommit,
@@ -28,19 +27,16 @@ import {
   currentBranch,
   findSessionWorktree,
   headCommit,
-  listLegacyIdentifierNames,
   publishedCommit,
   recordPublication,
 } from "../../repository/worktrees.mjs";
 
 export const caseKinds = {
   instruction: "instruction",
-  repair: "repair",
-  preview: "preview",
-  notice: "notice",
+  merge: "merge",
 };
 
-/** Outcomes stored with a reconciled instruction or repair. */
+/** Outcomes stored with a reconciled instruction. */
 export const reconcileOutcomes = {
   [reconcileResolutions.published]: "reconciled_published",
   [reconcileResolutions.notPublished]: "reconciled_not_published",
@@ -52,17 +48,9 @@ export const resolutionsByKind = {
     reconcileResolutions.published,
     reconcileResolutions.notPublished,
   ],
-  [caseKinds.repair]: [
-    reconcileResolutions.published,
-    reconcileResolutions.notPublished,
-  ],
-  [caseKinds.preview]: [
-    reconcileResolutions.commented,
-    reconcileResolutions.notCommented,
-  ],
-  [caseKinds.notice]: [
-    reconcileResolutions.delivered,
-    reconcileResolutions.resend,
+  [caseKinds.merge]: [
+    reconcileResolutions.merged,
+    reconcileResolutions.notMerged,
   ],
 };
 
@@ -86,33 +74,13 @@ function messageOf(error) {
   return error instanceof Error ? error.message : "unknown error";
 }
 
-// An instruction that is uncertain belongs to a worktree. The command cannot
-// attribute it before the installation has its salt and every worktree has an
-// opaque name, and it never creates the salt or migrates by itself: the
-// operator decides when the migration runs.
-const migrationRequired =
-  "The identifier migration has not run. Execute the migrate-identifiers command before listing or resolving an instruction case.";
-
-/**
- * The naming source of this installation for an instruction case. A missing
- * salt or a worktree that still carries a private name stops the case instead
- * of closing a publication that could not be marked.
- */
+// An instruction case is attributed to its worktree with the installation salt.
+// The command only reads it: a missing salt stops the case instead of closing a
+// publication that could not be marked.
 function instructionIdentifiers(config) {
-  let salt;
-  try {
-    salt = readIdentifierSalt(config.paths.state);
-  } catch {
-    throw new ReconcileCaseError(migrationRequired);
-  }
-  const legacyNames = listLegacyIdentifierNames({
-    repositoryPath: config.paths.repository,
-    worktreeRoot: config.paths.worktrees,
+  return createIdentifierNames({
+    salt: readIdentifierSalt(config.paths.state),
   });
-  if (legacyNames.length > 0) {
-    throw new ReconcileCaseError(migrationRequired);
-  }
-  return createIdentifierNames({ salt });
 }
 
 /** The facts of an interrupted instruction: its worktree and its open PR. */
@@ -173,82 +141,15 @@ async function instructionCase({ config, identifiers, row, github }) {
   return facts;
 }
 
-/** The facts of an interrupted repair: its pull request and the failed commit. */
-async function repairCase({ row, github }) {
-  const facts = {
-    kind: caseKinds.repair,
-    update_identifier: row.update_identifier,
-    sequence: row.sequence,
-    session_key: row.session_key,
-    created_at: row.created_at,
-    pull_request_number: row.pull_request_number,
-    failed_commit: row.commit_sha,
-    pull_request: null,
-    github: githubReadStates.unavailable,
-  };
-  try {
-    const pullRequest = await github.getPullRequest({
-      number: row.pull_request_number,
-    });
-    facts.pull_request = {
-      state: pullRequest.state,
-      head_sha: pullRequest.headSha,
-    };
-    facts.github = githubReadStates.ok;
-  } catch {
-    // The operator resolves nothing on a stale read: only the flag is printed.
-  }
-  return facts;
-}
-
-/** The facts of an interrupted `/preview` post: whether its comment exists. */
-async function previewCase({ row, github }) {
-  const facts = {
-    kind: caseKinds.preview,
-    update_identifier: row.update_identifier,
-    session_key: row.session_key,
-    created_at: row.created_at,
-    pull_request_number: row.pull_request_number,
-    commit: row.commit_sha,
-    comment_found: null,
-    github: githubReadStates.unavailable,
-  };
-  const requestedAt = Date.parse(row.created_at);
-  try {
-    const login = await github.getAuthenticatedLogin();
-    const comments = await github.listIssueComments({
-      number: row.pull_request_number,
-      since: row.created_at,
-    });
-    facts.comment_found = comments.some(
-      (comment) =>
-        comment.user?.login === login &&
-        comment.body === previewCommand &&
-        // A comment written before the request and edited later is not the
-        // service post of this request, and the second of the request itself
-        // cannot be told apart from an earlier one.
-        Date.parse(comment.created_at) > requestedAt,
-    );
-    facts.github = githubReadStates.ok;
-  } catch {
-    // A failed read never decides a case; it only removes the fact.
-  }
-  return facts;
-}
-
-/**
- * The facts of an unknown CI notice. Its result was read from GitHub before the
- * delivery, so it also says what the topic would have received.
- */
-function noticeCase({ row }) {
+/** The facts of an unknown merge request; resolving it reads the pull request. */
+function mergeCase({ row }) {
   return {
-    kind: caseKinds.notice,
+    kind: caseKinds.merge,
     update_identifier: row.update_identifier,
     session_key: row.session_key,
     created_at: row.created_at,
     pull_request_number: row.pull_request_number,
     commit: row.commit_sha,
-    result: row.result,
   };
 }
 
@@ -266,14 +167,8 @@ export async function listUncertainCases({ config, stores, github }) {
   for (const row of instructions) {
     cases.push(await instructionCase({ config, identifiers, row, github }));
   }
-  for (const row of stores.repairs?.uncertainRepairs() ?? []) {
-    cases.push(await repairCase({ row, github }));
-  }
-  for (const row of stores.previews?.uncertain() ?? []) {
-    cases.push(await previewCase({ row, github }));
-  }
-  for (const row of stores.repairs?.uncertainNotices() ?? []) {
-    cases.push(noticeCase({ row }));
+  for (const row of stores.merges?.uncertain() ?? []) {
+    cases.push(mergeCase({ row }));
   }
   return cases;
 }
@@ -300,23 +195,16 @@ function traceEntry(resolved, action = "uncertain_reconciled") {
   };
 }
 
-function recordTrace({ stores, entry }) {
-  if (stores.instructions === null) {
-    throw new ReconcileCaseError("The private trace database is missing.");
-  }
-  stores.instructions.recordTrace(entry);
-}
-
 function recordTraceBestEffort({ stores, entry, warn }) {
   try {
-    recordTrace({ stores, entry });
+    stores.instructions.recordTrace(entry);
   } catch (error) {
     warn(`The failure could not be traced: ${messageOf(error)}`);
   }
 }
 
-// A repair or a preview already has its success trace: if the guarded change
-// fails afterwards, the case is annotated and the command stops.
+// A merge already has its success trace: if the guarded change fails
+// afterwards, the case is annotated and the command stops.
 function failTransition({ stores, resolved, warn, error }) {
   recordTraceBestEffort({
     stores,
@@ -327,54 +215,13 @@ function failTransition({ stores, resolved, warn, error }) {
 }
 
 /**
- * A confirmed publication is not a confirmed notice: the topic must still
- * receive the report of the commit. The command rebuilds the durable watch the
- * failed registration never wrote, so the ordinary worker re-reads the pull
- * request and reports before `/merge` can resolve anything again. The watch is
- * written before the instruction changes; a failure keeps it uncertain. An
- * existing watch of the same update is left as it is.
- */
-function registerConfirmedWatch({
-  stores,
-  sessionKey,
-  updateIdentifier,
-  pullRequestNumber,
-  commit,
-}) {
-  if (stores.repairs === null) {
-    throw new ReconcileCaseError(
-      "The CI watch database is missing; the publication cannot be followed.",
-    );
-  }
-  if (stores.repairs.state(updateIdentifier) !== undefined) {
-    return;
-  }
-  stores.repairs.add({
-    updateIdentifier,
-    sessionKey,
-    pullRequestNumber,
-    commitSha: commit,
-  });
-}
-
-/**
  * The topic worktree is marked as published only when its head is exactly the
  * commit a person confirmed, so the same commit can never be published twice.
  * The marker is written before the instruction changes: a failure keeps the
  * case uncertain for a later attempt, and a marker of a confirmed commit is
  * never wrong. Any other local state is left untouched for a continuation.
  */
-async function recordConfirmedPublication({
-  config,
-  identifiers,
-  sessionKey,
-  commit,
-}) {
-  const worktree = await findSessionWorktree({
-    repositoryPath: config.paths.repository,
-    worktreeRoot: config.paths.worktrees,
-    name: identifiers.worktreeName(sessionKey),
-  });
+async function recordConfirmedPublication({ worktree, commit }) {
   if (worktree === null) {
     return;
   }
@@ -384,10 +231,77 @@ async function recordConfirmedPublication({
   recordPublication(worktree, commit);
 }
 
+/**
+ * Why a pull request cannot be the first publication of a topic, or null. A
+ * branch name alone does not identify it: a fork can use the same one.
+ */
+function firstPublicationRefusal({ pullRequest, repository, branch, commit }) {
+  if (pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()) {
+    return "does not come from the configured repository";
+  }
+  if (branch !== pullRequest.headRef) {
+    return "is not on the branch of the topic worktree";
+  }
+  if (pullRequest.baseRef !== "main") {
+    return "does not target main";
+  }
+  if (pullRequest.state !== "open") {
+    return "is not open";
+  }
+  if (pullRequest.previewRevoked) {
+    return "has its preview revoked";
+  }
+  if (pullRequest.headSha !== commit) {
+    return `has moved: its head is ${pullRequest.headSha}, not the --commit value`;
+  }
+  return null;
+}
+
+/**
+ * A topic without a binding published its first pull request in this
+ * instruction. As a normal publication does, the pull request gets the
+ * `preview` label if it lacks it and the topic is bound to it. The binding is
+ * permanent, so the pull request is verified first. The label comes before the
+ * binding: a bound topic is never labelled again.
+ */
+async function restoreFirstPublication({
+  stores,
+  github,
+  repository,
+  worktree,
+  sessionKey,
+  pullRequestNumber,
+  commit,
+}) {
+  const pullRequest = await github.getPullRequest({
+    number: pullRequestNumber,
+  });
+  const refusal = firstPublicationRefusal({
+    pullRequest,
+    repository,
+    branch: worktree === null ? null : await currentBranch(worktree),
+    commit,
+  });
+  if (refusal !== null) {
+    throw new ReconcileCaseError(
+      `Pull request #${pullRequestNumber} ${refusal}.`,
+    );
+  }
+  if (!pullRequest.previewLabeled) {
+    await github.addPreviewLabel({ number: pullRequestNumber });
+  }
+  stores.topicJobs.bind({
+    sessionKey,
+    branch: pullRequest.headRef,
+    pullRequestNumber,
+  });
+}
+
 async function resolveInstruction({
   config,
   stores,
   identifiers,
+  github,
   updateIdentifier,
   resolution,
   commit,
@@ -413,19 +327,48 @@ async function resolveInstruction({
   };
 
   if (published) {
-    registerConfirmedWatch({
-      stores,
-      sessionKey: row.session_key,
+    const worktree = await findSessionWorktree({
+      repositoryPath: config.paths.repository,
+      worktreeRoot: config.paths.worktrees,
+      name: identifiers.worktreeName(row.session_key),
+    });
+    const binding = stores.topicJobs.bindingOf(row.session_key);
+    if (binding === null) {
+      await restoreFirstPublication({
+        stores,
+        github,
+        repository: config.github.repository,
+        worktree,
+        sessionKey: row.session_key,
+        pullRequestNumber,
+        commit,
+      });
+    } else if (binding.pullRequestNumber !== pullRequestNumber) {
+      throw new ReconcileCaseError(
+        `The topic is bound to pull request #${binding.pullRequestNumber}, not #${pullRequestNumber}.`,
+      );
+    }
+    // A confirmed publication is not a confirmed notice: the topic must still
+    // receive the report of the commit. The record the failed registration never
+    // wrote lets the ordinary workers re-read the pull request and report before
+    // `/merge` can resolve anything again. It is written before the instruction
+    // changes; a failure keeps it uncertain. The CI watch of an existing record
+    // of this commit is left as it is.
+    stores.publications.record({
       updateIdentifier,
-      pullRequestNumber,
-      commit,
-    });
-    await recordConfirmedPublication({
-      config,
-      identifiers,
       sessionKey: row.session_key,
-      commit,
+      authorIdentifier: row.author_identifier,
+      pullRequestNumber,
+      commitSha: commit,
+      mergeSynchronization: stores.instructions
+        .traceEntries()
+        .some(
+          (entry) =>
+            entry.update_identifier === updateIdentifier &&
+            entry.action === mergeSynchronizationRequestedAction,
+        ),
     });
+    await recordConfirmedPublication({ worktree, commit });
   }
 
   // The transition and its trace are one transaction: the instruction is never
@@ -443,91 +386,50 @@ async function resolveInstruction({
   return resolved;
 }
 
-async function resolveRepair({
-  config,
+/**
+ * An uncertain merge is closed from the pull request itself: a merged pull
+ * request ends as `merged` with its merge commit, one that is not merged ends
+ * as `not_merged`, and the chosen resolution must match what GitHub says. A
+ * merge also needs the pinned head. The
+ * trace is written first, so a failure changes nothing. The topic already got
+ * the unknown-result answer, so no notice is sent.
+ */
+async function resolveMerge({
   stores,
-  identifiers,
+  github,
   updateIdentifier,
-  sequence,
-  failedCommit,
   resolution,
-  commit,
   warn,
 }) {
-  const row = (stores.repairs?.uncertainRepairs() ?? []).find(
-    (candidate) =>
-      candidate.sequence === sequence &&
-      candidate.update_identifier === updateIdentifier &&
-      candidate.commit_sha === failedCommit,
-  );
-  if (row === undefined) {
-    throw new ReconcileCaseError(
-      `Repair ${sequence} is not an uncertain case.`,
-    );
-  }
-  // The published commit is the one the repair pushed; without one, the failed
-  // commit identifies the case.
-  const resolved = {
-    kind: caseKinds.repair,
-    updateIdentifier,
-    sequence,
-    telegramUpdateIdentifier: row.update_identifier,
-    sessionKey: row.session_key,
-    pullRequestNumber: row.pull_request_number,
-    failedCommit,
-    commit: commit === undefined ? row.commit_sha : commit,
-    resolution,
-  };
-
-  // The trace lives in another database: it is written first, so a failure
-  // leaves the repair uncertain.
-  recordTrace({ stores, entry: traceEntry(resolved) });
-  if (resolution === reconcileResolutions.published) {
-    // A published repair left its commit in the topic worktree: marking it there
-    // keeps the same commit from being published twice, exactly as a confirmed
-    // instruction does.
-    await recordConfirmedPublication({
-      config,
-      identifiers,
-      sessionKey: row.session_key,
-      commit: resolved.commit,
-    });
-  }
-  let applied;
-  try {
-    applied = stores.repairs.resolveUncertainRepair({
-      updateIdentifier,
-      sequence,
-      failedCommit,
-      outcome: reconcileOutcomes[resolution],
-    });
-  } catch (error) {
-    failTransition({ stores, resolved, warn, error });
-  }
-  if (applied === null) {
-    failTransition({
-      stores,
-      resolved,
-      warn,
-      error: new ReconcileCaseError(
-        `Repair ${sequence} is not an uncertain case.`,
-      ),
-    });
-  }
-  return resolved;
-}
-
-function resolvePreview({ stores, updateIdentifier, resolution, warn }) {
-  const row = (stores.previews?.uncertain() ?? []).find(
+  const row = (stores.merges?.uncertain() ?? []).find(
     (candidate) => candidate.update_identifier === updateIdentifier,
   );
   if (row === undefined) {
     throw new ReconcileCaseError(
-      `Preview request ${updateIdentifier} is not an uncertain case.`,
+      `Merge ${updateIdentifier} is not an uncertain case.`,
+    );
+  }
+  const pullRequest = await github.getPullRequest({
+    number: row.pull_request_number,
+  });
+  const actual = pullRequest.merged
+    ? reconcileResolutions.merged
+    : reconcileResolutions.notMerged;
+  if (resolution !== actual) {
+    throw new ReconcileCaseError(
+      `Pull request #${row.pull_request_number} is ${actual} on GitHub, not ${resolution}.`,
+    );
+  }
+  if (
+    resolution === reconcileResolutions.merged &&
+    pullRequest.headSha !== row.commit_sha
+  ) {
+    throw new ReconcileCaseError(
+      `Pull request #${row.pull_request_number} was merged with a different head than the pinned commit.`,
     );
   }
   const resolved = {
-    kind: caseKinds.preview,
+    kind: caseKinds.merge,
     updateIdentifier,
     telegramUpdateIdentifier: row.update_identifier,
     sessionKey: row.session_key,
@@ -535,70 +437,23 @@ function resolvePreview({ stores, updateIdentifier, resolution, warn }) {
     commit: row.commit_sha,
     resolution,
   };
-
-  // The trace lives in another database: it is written first, so a failure
-  // leaves the request uncertain.
-  recordTrace({ stores, entry: traceEntry(resolved) });
+  stores.instructions.recordTrace(traceEntry(resolved));
   let applied;
   try {
     applied =
-      resolution === reconcileResolutions.commented
-        ? stores.previews.resolveUncertainCommented(updateIdentifier)
-        : stores.previews.resolveUncertainNotCommented(updateIdentifier);
+      resolution === reconcileResolutions.merged
+        ? stores.merges.markMerged(updateIdentifier, pullRequest.mergeCommitSha)
+        : stores.merges.markNotMerged(updateIdentifier);
   } catch (error) {
     failTransition({ stores, resolved, warn, error });
   }
-  if (applied === null) {
+  if (!applied) {
     failTransition({
       stores,
       resolved,
       warn,
       error: new ReconcileCaseError(
-        `Preview request ${updateIdentifier} is not an uncertain case.`,
-      ),
-    });
-  }
-  return resolved;
-}
-
-function resolveNotice({ stores, updateIdentifier, resolution, warn }) {
-  const row = (stores.repairs?.uncertainNotices() ?? []).find(
-    (candidate) => candidate.update_identifier === updateIdentifier,
-  );
-  if (row === undefined) {
-    throw new ReconcileCaseError(
-      `Notice ${updateIdentifier} is not an uncertain case.`,
-    );
-  }
-  const resolved = {
-    kind: caseKinds.notice,
-    updateIdentifier,
-    telegramUpdateIdentifier: row.update_identifier,
-    sessionKey: row.session_key,
-    pullRequestNumber: row.pull_request_number,
-    commit: row.commit_sha,
-    resolution,
-  };
-
-  // The trace lives in another database: it is written first, so a failure
-  // leaves the notice uncertain.
-  recordTrace({ stores, entry: traceEntry(resolved) });
-  let applied;
-  try {
-    applied =
-      resolution === reconcileResolutions.delivered
-        ? stores.repairs.resolveUncertainNoticeDelivered(updateIdentifier)
-        : stores.repairs.resolveUncertainNoticeResend(updateIdentifier);
-  } catch (error) {
-    failTransition({ stores, resolved, warn, error });
-  }
-  if (applied === null) {
-    failTransition({
-      stores,
-      resolved,
-      warn,
-      error: new ReconcileCaseError(
-        `Notice ${updateIdentifier} is not an uncertain case.`,
+        `Merge ${updateIdentifier} is not an uncertain case.`,
       ),
     });
   }
@@ -608,11 +463,10 @@ function resolveNotice({ stores, updateIdentifier, resolution, warn }) {
 function resolveCase({
   config,
   stores,
+  github,
   warn,
   kind,
   updateIdentifier,
-  sequence,
-  failedCommit,
   resolution,
   commit,
   pullRequestNumber,
@@ -629,37 +483,20 @@ function resolveCase({
         config,
         stores,
         identifiers: instructionIdentifiers(config),
+        github,
         updateIdentifier,
         resolution,
         commit,
         pullRequestNumber,
       });
-    case caseKinds.repair:
-      return resolveRepair({
-        config,
+    case caseKinds.merge:
+      return resolveMerge({
         stores,
-        // Only the publication marker of the topic worktree needs the naming
-        // source: a not published repair never touches it.
-        identifiers:
-          resolution === reconcileResolutions.published
-            ? instructionIdentifiers(config)
-            : null,
-        updateIdentifier,
-        sequence,
-        failedCommit,
-        resolution,
-        commit,
-        warn,
-      });
-    case caseKinds.preview:
-      return resolvePreview({
-        stores,
+        github,
         updateIdentifier,
         resolution,
         warn,
       });
-    case caseKinds.notice:
-      return resolveNotice({ stores, updateIdentifier, resolution, warn });
     default:
       throw new ReconcileCaseError(`Unknown case kind ${kind}.`);
   }
@@ -677,13 +514,7 @@ async function notify({ stores, telegram, resolved, warn }) {
     stores.notes?.addNote({
       sessionKey: resolved.sessionKey,
       text,
-      // A repair row sequence is reused by a later attempt, so the identity of
-      // the effect names it too: two attempts of the same instruction are two
-      // different results.
-      effectKey:
-        resolved.kind === caseKinds.repair
-          ? `reconcile:${resolved.kind}:${resolved.updateIdentifier}:${resolved.sequence}`
-          : `reconcile:${resolved.kind}:${resolved.updateIdentifier}`,
+      effectKey: `reconcile:${resolved.kind}:${resolved.updateIdentifier}`,
     });
   } catch (error) {
     warn(
@@ -715,18 +546,15 @@ async function notify({ stores, telegram, resolved, warn }) {
  * Resolve one case with the decision of a person. Every store update is guarded
  * by the uncertain state, so an already resolved case is refused instead of
  * being overwritten. A resolution is never kept without its trace, and a failed
- * notice never undoes one. A reconciled notice sends no topic notice: `delivered`
- * means the topic already received it and `resend` asks the ordinary worker to
- * send it again.
+ * notice never undoes one. A reconciled merge sends no topic notice.
  */
 export async function resolveUncertainCase({
   config,
   stores,
   telegram,
+  github,
   kind,
   updateIdentifier,
-  sequence,
-  failedCommit,
   resolution,
   commit,
   pullRequestNumber,
@@ -735,16 +563,15 @@ export async function resolveUncertainCase({
   const resolved = await resolveCase({
     config,
     stores,
+    github,
     warn,
     kind,
     updateIdentifier,
-    sequence,
-    failedCommit,
     resolution,
     commit,
     pullRequestNumber,
   });
-  if (resolved.kind !== caseKinds.notice) {
+  if (resolved.kind === caseKinds.instruction) {
     await notify({ stores, telegram, resolved, warn });
   }
   return resolved;

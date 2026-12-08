@@ -1,10 +1,13 @@
 // Composition for this application. The coordinator receives operations;
 // the project policy chooses prompts/checks and the adapters execute them.
 
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runAgent } from "../runtime/agent.mjs";
-import { classifyRequest as classifyWithModel } from "../runtime/request-kind.mjs";
 import { agentSecrets } from "../config.mjs";
 import { openIdentifierNames } from "../repository/identifiers.mjs";
+import { registeredWorktree, runGit } from "../repository/trusted-git.mjs";
 import {
   runSandboxedCommand,
   stopSandboxedCommands,
@@ -12,7 +15,7 @@ import {
 import { createPublisher } from "../repository/publisher.mjs";
 import { createAttachmentStore } from "../attachments/store.mjs";
 import { scaleImageAttachments } from "../attachments/scale.mjs";
-import { createCiWatchRegistration } from "./ci-watch.mjs";
+import { createPublicationRegistration } from "./ci-watch.mjs";
 import {
   buildInstructionPrompt,
   formatMadridInstant,
@@ -20,27 +23,24 @@ import {
   sandboxPrepareCommand,
 } from "../policy/development.mjs";
 import { createInstructionRunner } from "./run-instruction.mjs";
-import { createTopicJobMigration } from "./topic-job-migration.mjs";
-import {
-  createTopicPullRequestFinder,
-  createLiveTopicStateReader,
-} from "./topic-state.mjs";
+import { createLiveTopicStateReader } from "./topic-state.mjs";
 
 export function createProjectRunner({
   config,
   github,
   environment = process.env,
-  ciWatches,
+  publications,
   mergeRequests,
   topicJobs,
-  requestPreview,
-  followPreview,
   requestMerge,
+  requestMergeConfirmation,
   prepareAttachment,
   attachmentStore = createAttachmentStore({
     stateDirectory: config.paths.state,
   }),
   sessionNotes,
+  research,
+  researchReview,
   recordTrace,
   // The service fixes the instant a post is published with: the sandbox clock
   // is not trusted for it.
@@ -48,28 +48,7 @@ export function createProjectRunner({
   stopCommands = stopSandboxedCommands,
   executeSandbox = runSandboxedCommand,
   executeAgent = runAgent,
-  classifyRequest = (context) =>
-    classifyWithModel(config, { ...context, environment }),
   runModel = async (context) => {
-    if (context.kind !== "consultation" && !context.worktreePrepared) {
-      const preparation = await executeSandbox({
-        image: config.model.sandboxImage,
-        workspacePath: context.worktreePath,
-        worktreeRoot: config.paths.worktrees,
-        command: ["bash", "-lc", sandboxPrepareCommand],
-        limits: config.limits,
-        sessionIdentifier: context.sandboxIdentifier,
-        timeoutMilliseconds: config.limits.executionTimeoutMs,
-        signal: context.signal,
-      });
-      context.signal?.throwIfAborted();
-      if (preparation.timedOut) {
-        return { timedOut: true };
-      }
-      if (preparation.exitCode !== 0) {
-        return { preparationFailed: true };
-      }
-    }
     // The turn starts inside the runtime, after the profile is ready and right
     // before Pi receives the prompt: the message is built there with the effects
     // of the topic, and a preparation that failed keeps them undelivered.
@@ -78,17 +57,15 @@ export function createProjectRunner({
       environment,
       stopCommands,
       buildMessage: (serviceNotes) =>
-        buildInstructionPrompt(context.instruction, context.kind, {
+        buildInstructionPrompt(context.instruction, {
           serviceNotes,
           currentInstant: formatMadridInstant(now()),
           topicState: context.topicState,
         }),
-      readOnly: context.kind === "consultation",
     });
   },
   // Reading the pixels of an untrusted image happens only inside the sandbox.
-  // The command installs the offline dependencies first, so the runtime turn
-  // that follows does not repeat the preparation.
+  // The command installs the offline dependencies first.
   scaleAttachments = ({ images, worktreePath, sandboxIdentifier, signal }) =>
     scaleImageAttachments({
       images,
@@ -107,47 +84,90 @@ export function createProjectRunner({
           signal: commandSignal,
         }),
     }),
-  runChecks = (context) =>
-    executeSandbox({
-      image: config.model.sandboxImage,
-      workspacePath: context.worktreePath,
-      worktreeRoot: config.paths.worktrees,
-      command: ["bash", "-lc", sandboxCheckCommand(context.checkCommand)],
-      limits: config.limits,
-      sessionIdentifier: context.sandboxIdentifier,
-      timeoutMilliseconds: config.limits.executionTimeoutMs,
-      signal: context.signal,
-    }),
+  runChecks = async (context) => {
+    const worktree = registeredWorktree(
+      config.paths.repository,
+      context.worktreePath,
+    );
+    const files = await runGit(
+      worktree,
+      ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+      {
+        signal: context.signal,
+        maxBuffer: 64 * 1024 * 1024,
+        encoding: "buffer",
+      },
+    );
+    const deletedFiles = await runGit(
+      worktree,
+      ["ls-files", "--deleted", "-z"],
+      {
+        signal: context.signal,
+        maxBuffer: 64 * 1024 * 1024,
+        encoding: "buffer",
+      },
+    );
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const deleted = new Set(decoder.decode(deletedFiles).split("\0"));
+    const inventory = `${decoder
+      .decode(files)
+      .split("\0")
+      .filter(Boolean)
+      .map((file) => `${deleted.has(file) ? "D" : "P"}${file}`)
+      .join("\0")}\0`;
+    const directory = await mkdtemp(join(tmpdir(), "mountain-agent-docs-"));
+    const documentationFilesPath = join(directory, "files");
+    let failure;
+    let result;
+    try {
+      await writeFile(documentationFilesPath, inventory, { mode: 0o600 });
+      result = await executeSandbox({
+        image: config.model.sandboxImage,
+        workspacePath: context.worktreePath,
+        worktreeRoot: config.paths.worktrees,
+        command: ["bash", "-lc", sandboxCheckCommand(context.checkCommand)],
+        limits: config.limits,
+        sessionIdentifier: context.sandboxIdentifier,
+        timeoutMilliseconds: config.limits.executionTimeoutMs,
+        signal: context.signal,
+        documentationFilesPath,
+      });
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      await rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      failure ??= error;
+    }
+    if (failure) throw failure;
+    return result;
+  },
   logger,
 }) {
   // One installation salt names every worktree and every public branch suffix:
   // the workflow never derives a name from a Telegram identifier itself.
   const identifiers = openIdentifierNames(config.paths.state);
-  // The pull request this topic published last and still owns, from the CI
-  // watches: without them the service knows none.
-  // The state block still describes the change a topic closed or merged, while
-  // the classifier only receives a pull request the topic can continue working
-  // on.
-  const findOwnedTopicPullRequest = ciWatches
-    ? createTopicPullRequestFinder(ciWatches)
-    : undefined;
-  const findTopicPullRequest = ciWatches
-    ? createTopicPullRequestFinder(ciWatches, {
-        includeEnded: false,
-        mergeRequests,
-      })
-    : undefined;
   return createInstructionRunner({
     repositoryPath: config.paths.repository,
     worktreeRoot: config.paths.worktrees,
     identifiers,
-    classifyRequest,
     runModel,
     runChecks,
+    secrets: agentSecrets(config),
     logger,
-    requestPreview,
-    followPreview,
     requestMerge,
+    requestMergeConfirmation,
+    research,
+    prepareResearchJob: (jobId, options) =>
+      researchReview.ensure(jobId, options),
+    isResearchAffected: (jobId) => researchReview.isTainted(jobId),
+    reviewedCommit: async (jobId) => {
+      const { reviewId } = await researchReview.status(jobId);
+      return reviewId === null
+        ? null
+        : (await researchReview.candidate(jobId, reviewId)).commit;
+    },
     prepareAttachment,
     scaleAttachments,
     attachmentStore,
@@ -156,38 +176,27 @@ export function createProjectRunner({
     repositoryName: config.github.repository,
     readBoundPullRequest: (number, { signal }) =>
       github.getPullRequest({ number, signal }),
-    migrateTopicJob:
-      topicJobs && ciWatches
-        ? createTopicJobMigration({
-            topicJobs,
-            ciWatches,
-            github,
-            repositoryName: config.github.repository,
-          })
-        : undefined,
     recordTrace,
-    findTopicPullRequest,
     // The state of the topic every turn receives, from the service's own stores:
     // the model cannot read the pull request, its checks or the preview inside
     // the sandbox.
-    readTopicState:
-      ciWatches && mergeRequests
-        ? createLiveTopicStateReader({
-            github,
-            requiredChecks: config.github.requiredChecks,
-            logger,
-            ciWatches,
-            mergeRequests,
-            findTopicPullRequest: findOwnedTopicPullRequest,
-            repositoryName: config.github.repository,
-          })
-        : undefined,
-    registerCiWatch: ciWatches
-      ? createCiWatchRegistration({ store: ciWatches, logger })
-      : undefined,
+    readTopicState: createLiveTopicStateReader({
+      github,
+      requiredChecks: config.github.requiredChecks,
+      logger,
+      publications,
+      mergeRequests,
+      repositoryName: config.github.repository,
+    }),
+    registerPublication: createPublicationRegistration({
+      store: publications,
+      logger,
+    }),
     publishChange: createPublisher({
       github,
-      secrets: agentSecrets(config, environment),
+      repository: config.github.repository,
+      secrets: agentSecrets(config),
+      researchReview,
     }),
   });
 }

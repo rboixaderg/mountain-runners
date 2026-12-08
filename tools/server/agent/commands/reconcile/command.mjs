@@ -4,28 +4,32 @@
 //   node commands/reconcile/cli.mjs list
 //   node commands/reconcile/cli.mjs resolve --kind <kind> --update <id>
 //     --resolution <value> [--commit <40-hex SHA>] [--pull-request <n>]
-//     [--sequence <id> --failed-commit <40-hex SHA>]
 //
 // The command reads the same configuration as the service, because it needs the
 // GitHub and Telegram credentials. It never resolves a case on its own: a person
 // reads GitHub, chooses the resolution and the command applies exactly that one.
-// `list` only reads; `resolve` never executes the instruction again and never
-// pushes, comments or merges.
+// It refuses to run unless the service is stopped. `list` closes no case, but,
+// like `resolve`, it first imports the separate databases of an earlier version.
+// `resolve` never executes the instruction again and never pushes, comments or
+// merges.
 //
-// The command never creates a database: a missing state database has no case of
-// its kind.
+// The command never creates an empty database: a state directory without one has
+// no case. Only the separate databases of an earlier version are migrated.
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { AdmissionQueue } from "telegram-pi-bridge/sessions";
 import { TelegramApi } from "telegram-pi-bridge/telegram";
 import { readAgentConfig } from "../../config.mjs";
 import { reconcileResolutions } from "../../policy/development.mjs";
-import { CiWatchStore } from "../../repository/ci-watch-store.mjs";
 import { GitHubTrust } from "../../repository/github.mjs";
-import { PreviewRequestStore } from "../../repository/preview-request-store.mjs";
+import { migrateLegacyState } from "../../repository/legacy-state.mjs";
+import { MergeRequestStore } from "../../repository/merge-request-store.mjs";
+import { PublicationStore } from "../../repository/publication-store.mjs";
 import { SessionNoteStore } from "../../repository/session-note-store.mjs";
+import { stateDatabasePath } from "../../repository/state-database.mjs";
+import { TopicJobStore } from "../../repository/topic-job-store.mjs";
+import { isStoppedServiceState, serviceState } from "../service-state.mjs";
 import {
   caseKinds,
   listUncertainCases,
@@ -36,22 +40,18 @@ import {
 const usage = `Usage: node commands/reconcile/cli.mjs list
        node commands/reconcile/cli.mjs resolve --kind <kind> --update <id>
          --resolution <value> [--commit <sha>] [--pull-request <n>]
-         [--sequence <id> --failed-commit <sha>]
 
 Reconcile the cases that keep the service from starting because an external
 result is unknown. The service must be stopped.
 
 Options:
-  --kind <kind>           instruction, repair, preview or notice
+  --kind <kind>           instruction or merge
   --update <id>           Telegram update printed by list for that case
-  --resolution <value>    instruction and repair: published, not_published
-                          preview: commented, not_commented
-                          notice: delivered, resend
+  --resolution <value>    instruction: published, not_published
+                          merge: merged, not_merged (checked on GitHub)
   --commit <sha>          full commit SHA, required by --resolution published
   --pull-request <n>      pull request of a published instruction; the command
-                          restores the CI watch the failed registration lost
-  --sequence <id>         repair row sequence printed by list
-  --failed-commit <sha>   failed commit printed by list, required for a repair`;
+                          restores the CI watch the failed registration lost`;
 
 const commitPattern = /^[a-f0-9]{40}$/u;
 const positiveIntegerPattern = /^[1-9]\d*$/u;
@@ -115,31 +115,6 @@ function parseResolve(values) {
   const pullRequestNumber = followPublishedInstruction
     ? readPositiveInteger(values["pull-request"], "--pull-request")
     : null;
-  if (kind === caseKinds.repair) {
-    const sequence = readPositiveInteger(values.sequence, "--sequence");
-    const failedCommit = readCommit(values["failed-commit"], "--failed-commit");
-    // The published commit is a different commit. Accepting the failed one would
-    // mark as published the commit whose checks failed.
-    if (commit !== undefined && commit === failedCommit) {
-      throw new ReconcileInputError(
-        "--commit must be the published commit, not the failed one.",
-      );
-    }
-    return {
-      command: "resolve",
-      kind,
-      updateIdentifier,
-      sequence,
-      failedCommit,
-      resolution,
-      commit,
-    };
-  }
-  if (values.sequence !== undefined || values["failed-commit"] !== undefined) {
-    throw new ReconcileInputError(
-      "--sequence and --failed-commit are only accepted with --kind repair.",
-    );
-  }
   return {
     command: "resolve",
     kind,
@@ -162,8 +137,6 @@ function parseCommandArguments(argv) {
         resolution: { type: "string" },
         commit: { type: "string" },
         "pull-request": { type: "string" },
-        sequence: { type: "string" },
-        "failed-commit": { type: "string" },
       },
       allowPositionals: true,
       strict: true,
@@ -187,39 +160,36 @@ function parseCommandArguments(argv) {
   throw new ReconcileInputError("Expected the list or resolve command.");
 }
 
-// A missing database has no case of its kind and is never created. A store that
-// cannot be opened closes the ones already open, so a failed command never
-// leaves a database locked.
-function openStores(config, { includeNotes }) {
-  const databasePath = (fileName) => join(config.paths.state, fileName);
-  const admissionPath = databasePath("admission.sqlite");
-  const ciWatchPath = databasePath("ci-watch.sqlite");
-  const previewPath = databasePath("preview-request.sqlite");
-  const sessionNotesPath = databasePath("session-notes.sqlite");
+// A state directory without a database has no case and none is created. The
+// separate databases of an earlier version, as a restored backup holds, are
+// imported first. A store that cannot be opened closes the ones already open, so
+// a failed command never leaves the database locked.
+function openStores(config, command, warn) {
   const stores = {
     instructions: null,
-    repairs: null,
-    previews: null,
+    publications: null,
     notes: null,
+    topicJobs: null,
+    merges: null,
   };
+  migrateLegacyState(config.paths.state, {
+    logger: (event, detail) => warn(`${event} ${detail}`),
+  });
+  const path = stateDatabasePath(config.paths.state);
+  if (!existsSync(path)) {
+    return stores;
+  }
   try {
-    stores.instructions = existsSync(admissionPath)
-      ? new AdmissionQueue(admissionPath, {
-          maxPending: config.limits.maxPendingInstructions,
-        })
-      : null;
-    stores.repairs = existsSync(ciWatchPath)
-      ? new CiWatchStore(ciWatchPath)
-      : null;
-    stores.previews = existsSync(previewPath)
-      ? new PreviewRequestStore(previewPath)
-      : null;
+    stores.instructions = new AdmissionQueue(path, {
+      maxPending: config.limits.maxPendingInstructions,
+    });
+    stores.publications = new PublicationStore(path);
     // Listing reads no note: opening the store would recover the claims of a
     // previous turn and mutate it, which a read-only command never does.
     stores.notes =
-      includeNotes && existsSync(sessionNotesPath)
-        ? new SessionNoteStore(sessionNotesPath)
-        : null;
+      command.command === "resolve" ? new SessionNoteStore(path) : null;
+    stores.merges = new MergeRequestStore(path);
+    stores.topicJobs = new TopicJobStore(path);
   } catch (error) {
     closeStores(stores);
     throw error;
@@ -228,14 +198,15 @@ function openStores(config, { includeNotes }) {
 }
 
 function closeStores(stores) {
+  stores.merges?.close();
+  stores.topicJobs?.close();
   stores.notes?.close();
-  stores.previews?.close();
-  stores.repairs?.close();
+  stores.publications?.close();
   stores.instructions?.close();
 }
 
 function resolvedJson(resolved) {
-  const output = {
+  return {
     kind: resolved.kind,
     update_identifier: resolved.updateIdentifier,
     session_key: resolved.sessionKey,
@@ -243,10 +214,6 @@ function resolvedJson(resolved) {
     pull_request_number: resolved.pullRequestNumber,
     commit: resolved.commit ?? null,
   };
-  if (resolved.kind === caseKinds.repair) {
-    output.sequence = resolved.sequence;
-  }
-  return output;
 }
 
 /**
@@ -258,6 +225,7 @@ export async function runReconcileCommand({
   environment = process.env,
   github: githubOverride,
   telegram: telegramOverride,
+  readServiceState = serviceState,
   write = (text) => process.stdout.write(text),
   warn = (message) => process.stderr.write(`${message}\n`),
 } = {}) {
@@ -282,43 +250,47 @@ export async function runReconcileCommand({
     return 1;
   }
 
+  const state = readServiceState();
+  if (!isStoppedServiceState(state)) {
+    warn(
+      `Refusing to run while systemctl is-active mountain-agent reports ${JSON.stringify(state)}. Stop mountain-agent.service first.`,
+    );
+    return 1;
+  }
+
   let stores;
   try {
-    stores = openStores(config, {
-      // A resolution tells the topic, so its note store is needed; a list only
-      // reads the cases.
-      includeNotes: command.command !== "list",
-    });
+    stores = openStores(config, command, warn);
   } catch (error) {
     warn(error instanceof Error ? error.message : "unknown error");
     return 1;
   }
   try {
+    const github =
+      githubOverride ??
+      new GitHubTrust({
+        token: config.github.token,
+        repository: config.github.repository,
+      });
     if (command.command === "list") {
-      const github =
-        githubOverride ??
-        new GitHubTrust({
-          token: config.github.token,
-          repository: config.github.repository,
-        });
       const cases = await listUncertainCases({ config, stores, github });
       for (const facts of cases) {
         write(`${JSON.stringify(facts)}\n`);
       }
       return 0;
     }
-    // A resolution reads no pull request: it applies exactly the decision the
-    // person already checked on GitHub.
+    // A resolution applies the decision the person already checked on GitHub. A
+    // merge reads the pull request again to refuse a wrong decision, and the
+    // first publication of a topic reads it to restore its label and binding.
     const resolved = await resolveUncertainCase({
       config,
       stores,
       telegram:
         telegramOverride ??
         new TelegramApi({ botToken: config.telegram.botToken }),
+      github,
       kind: command.kind,
       updateIdentifier: command.updateIdentifier,
-      sequence: command.sequence,
-      failedCommit: command.failedCommit,
       resolution: command.resolution,
       commit: command.commit,
       pullRequestNumber: command.pullRequestNumber,

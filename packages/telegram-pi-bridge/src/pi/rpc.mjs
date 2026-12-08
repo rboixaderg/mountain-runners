@@ -5,9 +5,33 @@
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 
-const maximumOutputBytes = 1024 * 1024;
+// RPC records that repeat whole messages, and so the base64 images of the
+// prompt and of tool results: `agent_end` carries every message of the run
+// (Pi's agent-loop.js and rpc-mode.js, which writes each event as one line).
+// The client reads none of them, so they are dropped as they stream in: they
+// are never buffered and count against no limit. The match relies on Pi writing
+// `type`, and the `role` of a message, as the first key.
+const discardedRecordPattern =
+  /^\{"type":(?:"(?:message_start|turn_end|agent_end|tool_execution_end)",|"message_end","message":\{"role":"(?:user|toolResult)",)/u;
+// Longer than any prefix the pattern above can match.
+const recordHeadLength = 64;
 
-export function buildPiArguments({
+// Streamed stdout+stderr budget for a multi-step RPC turn, paired with smaller
+// per-buffer caps so memory stays strictly bounded even on verbose turns.
+const maximumOutputBytes = 16 * 1024 * 1024;
+const maximumLineBytes = 2 * 1024 * 1024;
+const maximumStderrBytes = 1024 * 1024;
+const maximumAssistantTextBytes = 1024 * 1024;
+
+export class PiRunError extends Error {
+  constructor(message, diagnostics) {
+    super(message);
+    this.name = "PiRunError";
+    this.diagnostics = diagnostics;
+  }
+}
+
+function buildPiArguments({
   model,
   sessionIdentifier,
   sessionDirectory,
@@ -153,6 +177,7 @@ export async function runPiPrompt({
   );
 
   let text = "";
+  let textBytes = 0;
   // The provider error of a turn that ended without an answer, such as a rate
   // limit. The transport reports it; only the caller decides what it means.
   let errorMessage = null;
@@ -161,9 +186,13 @@ export async function runPiPrompt({
   let aborted = false;
   let outputLimitExceeded = false;
   let outputBytes = 0;
+  let stderrBytes = 0;
 
   const stderr = [];
-  let buffer = "";
+  const lineChunks = [];
+  let lineBytes = 0;
+  let lineLength = 0;
+  let discardingLine = false;
 
   const settle = new Promise((resolvePromise, rejectPromise) => {
     const abortHandler = () => {
@@ -186,14 +215,25 @@ export async function runPiPrompt({
       callback();
     };
 
-    const acceptOutput = (chunk) => {
-      // A timed-out run never becomes a settled one, even when a last line was
-      // already in flight: its result is unknown and cleanup must still run.
-      if (finished || outputLimitExceeded || aborted || timedOut) return false;
-      outputBytes += Buffer.byteLength(chunk);
+    const failOutputLimit = () => {
+      outputLimitExceeded = true;
+      lineChunks.length = 0;
+      lineBytes = 0;
+      stderr.length = 0;
+      child.kill("SIGKILL");
+      child.stdout.destroy?.();
+      child.stderr.destroy?.();
+    };
+
+    // A timed-out run never becomes a settled one, even when a last line was
+    // already in flight: its result is unknown and cleanup must still run.
+    const isOutputIgnored = () =>
+      finished || outputLimitExceeded || aborted || timedOut;
+
+    const acceptOutput = (bytes) => {
+      outputBytes += bytes;
       if (outputBytes > maximumOutputBytes) {
-        outputLimitExceeded = true;
-        child.kill("SIGKILL");
+        failOutputLimit();
         return false;
       }
       return true;
@@ -213,24 +253,34 @@ export async function runPiPrompt({
       if (record === null || typeof record !== "object") {
         return;
       }
-      if (record.type === "response" && record.command === "prompt") {
+      if (record.type === "response") {
+        // The prompt is the only command sent, so any failed response, such as
+        // a `parse` error, means the turn will never run.
         if (record.success === false) {
           finish(() =>
             rejectPromise(
               new Error(
-                `Pi rejected the prompt: ${record.error ?? "unknown error"}`,
+                `Pi rejected the ${record.command}: ${record.error ?? "unknown error"}`,
               ),
             ),
           );
-        } else if (record.data?.disposition === "handled") {
+        } else if (
+          record.command === "prompt" &&
+          record.data?.disposition === "handled"
+        ) {
           settled = true;
           finish(() => resolvePromise({ text, handled: true, aborted: false }));
         }
       } else if (record.type === "message_end") {
         const answer = assistantText(record.message);
         if (answer !== "") {
-          if (text !== "") text += "\n\n";
-          text += answer;
+          const addition = text === "" ? answer : `\n\n${answer}`;
+          textBytes += Buffer.byteLength(addition);
+          if (textBytes > maximumAssistantTextBytes) {
+            failOutputLimit();
+            return;
+          }
+          text += addition;
           // An answer that arrived after a failed attempt is the turn's result.
           errorMessage = null;
         } else if (
@@ -246,42 +296,94 @@ export async function runPiPrompt({
         );
       }
     };
+    // Buffers part of the current stdout line, unless the line is a discarded
+    // record. Returns false once a limit stops the run.
+    const bufferLine = (segment) => {
+      if (discardingLine) return true;
+      if (lineLength < recordHeadLength) {
+        const head = `${lineChunks.join("")}${segment.slice(0, recordHeadLength)}`;
+        if (discardedRecordPattern.test(head)) {
+          lineChunks.length = 0;
+          lineBytes = 0;
+          discardingLine = true;
+          return true;
+        }
+      }
+      const segmentBytes = Buffer.byteLength(segment);
+      if (!acceptOutput(segmentBytes)) return false;
+      lineBytes += segmentBytes;
+      if (lineBytes > maximumLineBytes) {
+        failOutputLimit();
+        return false;
+      }
+      lineChunks.push(segment);
+      lineLength += segment.length;
+      return true;
+    };
+
+    const takeLine = () => {
+      const line = lineChunks.join("");
+      lineChunks.length = 0;
+      lineBytes = 0;
+      lineLength = 0;
+      discardingLine = false;
+      return line;
+    };
+
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      if (acceptOutput(chunk)) stderr.push(chunk);
+      const chunkBytes = Buffer.byteLength(chunk);
+      if (isOutputIgnored() || !acceptOutput(chunkBytes)) return;
+      stderrBytes += chunkBytes;
+      if (stderrBytes > maximumStderrBytes) {
+        failOutputLimit();
+        return;
+      }
+      stderr.push(chunk);
     });
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      if (!acceptOutput(chunk)) return;
-      buffer += chunk;
+      if (isOutputIgnored()) return;
+      let cursor = 0;
       let separator;
-      while (!finished && (separator = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, separator);
-        buffer = buffer.slice(separator + 1);
-        handleLine(line);
+      while (
+        !finished &&
+        !outputLimitExceeded &&
+        (separator = chunk.indexOf("\n", cursor)) !== -1
+      ) {
+        if (!bufferLine(chunk.slice(cursor, separator))) return;
+        cursor = separator + 1;
+        // The newline of a kept line counts too, so empty lines are bounded.
+        if (!discardingLine && !acceptOutput(1)) return;
+        handleLine(takeLine());
+      }
+      if (!finished && !outputLimitExceeded && cursor < chunk.length) {
+        bufferLine(chunk.slice(cursor));
       }
     });
     // The last record may arrive without a trailing newline; the end of the
     // stream is still a complete line boundary.
     child.stdout.on("end", () => {
-      if (finished || aborted || timedOut || outputLimitExceeded) return;
-      const trailing = buffer;
-      buffer = "";
-      handleLine(trailing);
+      if (isOutputIgnored() || lineChunks.length === 0) return;
+      handleLine(takeLine());
     });
 
     // The child emits `spawn` once the process exists. The prompt is written
     // only then, and only while the turn is still wanted.
     child.on("spawn", () => sendPrompt());
     child.on("error", (error) => finish(() => rejectPromise(error)));
-    child.on("close", (exitCode) => {
+    child.on("close", (exitCode, closeSignal) => {
       if (settled) {
         return;
       }
       finish(() => {
         if (outputLimitExceeded) {
-          rejectPromise(new Error("The Pi run exceeded the output limit."));
+          rejectPromise(
+            new PiRunError("The Pi run exceeded the output limit.", {
+              reason: "output_limit",
+            }),
+          );
           return;
         }
         if (aborted) {
@@ -294,12 +396,19 @@ export async function runPiPrompt({
         }
 
         rejectPromise(
-          new Error(`Pi exited with code ${exitCode} before settling.`),
+          new PiRunError(`Pi exited with code ${exitCode} before settling.`, {
+            reason: "premature_exit",
+            exitCode,
+            signal: closeSignal,
+          }),
         );
       });
     });
 
-    child.stdin.on("error", (error) => finish(() => rejectPromise(error)));
+    child.stdin.on("error", (error) => {
+      if (outputLimitExceeded) return;
+      finish(() => rejectPromise(error));
+    });
     function sendPrompt() {
       // A process that is already gone, or a turn that is no longer wanted,
       // cannot receive the prompt: the close or abort handler reports why it

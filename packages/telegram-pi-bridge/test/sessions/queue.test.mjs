@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { AdmissionQueue } from "../../src/sessions/queue.mjs";
+import { InspectableQueue as AdmissionQueue } from "../inspectable-queue.mjs";
 
 function databasePath(context) {
   const directory = mkdtempSync(join(tmpdir(), "telegram-pi-admission-"));
@@ -48,6 +48,21 @@ test("keeps an accepted instruction across a restart and deduplicates its update
   assert.equal(queue.complete(1, "pr_created"), true);
   assert.equal(queue.status(1), "done");
   assert.equal(queue.isBlocked(), false);
+  assert.equal(queue.admit(request(2)), "accepted");
+  queue.close();
+});
+
+test("reports pending instructions until every admitted one has started", (context) => {
+  const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
+  assert.equal(queue.hasPendingInstructions(), false);
+  queue.admit(request(1));
+  queue.admit(request(2));
+  assert.equal(queue.hasPendingInstructions(), true);
+  queue.next();
+  assert.equal(queue.hasPendingInstructions(), true);
+  queue.complete(1, "answered");
+  queue.next();
+  assert.equal(queue.hasPendingInstructions(), false);
   queue.close();
 });
 
@@ -214,61 +229,6 @@ test("creates the indexes that back the queue queries", (context) => {
   }
 });
 
-test("rolls the migration back when it fails", (context) => {
-  const path = databasePath(context);
-  const database = new DatabaseSync(path);
-  database.exec(`
-    CREATE TABLE instructions (
-      sequence INTEGER PRIMARY KEY,
-      update_identifier INTEGER NOT NULL UNIQUE,
-      message_identifier INTEGER NOT NULL,
-      session_key TEXT NOT NULL,
-      author_identifier INTEGER NOT NULL,
-      instruction TEXT NOT NULL,
-      attachment TEXT,
-      status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'uncertain', 'done', 'rejected')),
-      outcome TEXT,
-      created_at TEXT NOT NULL
-    );
-    CREATE TRIGGER refuse_migration BEFORE UPDATE ON instructions
-    BEGIN SELECT RAISE(ABORT, 'synthetic migration failure'); END;
-  `);
-  database
-    .prepare(
-      `INSERT INTO instructions
-         (update_identifier, message_identifier, session_key, author_identifier, instruction, attachment, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      1,
-      1001,
-      "-1001234567890:7",
-      42,
-      "instruction 1",
-      "{}",
-      "pending",
-      "2026-01-01T00:00:00.000Z",
-    );
-  database.close();
-
-  assert.throws(
-    () => new AdmissionQueue(path, { maxPending: 10 }),
-    /synthetic migration failure/u,
-  );
-
-  const check = new DatabaseSync(path);
-  try {
-    const columns = check.prepare("PRAGMA table_info(instructions)").all();
-    assert.equal(
-      columns.some((column) => column.name === "attachments"),
-      false,
-      "the failed migration left the old schema",
-    );
-  } finally {
-    check.close();
-  }
-});
-
 test("persists the Telegram offset and appends private trace entries", (context) => {
   const path = databasePath(context);
   let queue = new AdmissionQueue(path, { maxPending: 10 });
@@ -314,6 +274,21 @@ test("tells whether the session has another instruction pending or running", (co
   queue.close();
 });
 
+test("counts an unknown result as unsettled work of its session", (context) => {
+  const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
+  const topic = "-1001234567890:7";
+  queue.admit(request(1));
+  assert.equal(queue.hasUnsettledInstructions(topic, 2), true);
+  queue.next();
+  assert.equal(queue.hasUnsettledInstructions(topic, 2), true);
+  queue.markUncertain(1, "uncertain");
+
+  assert.equal(queue.hasUnsettledInstructions(topic, 2), true);
+  assert.equal(queue.hasUnsettledInstructions(topic, 1), false);
+  assert.equal(queue.hasOtherInstructions(topic, 2), false);
+  queue.close();
+});
+
 test("stores the attachments with the admitted instruction", (context) => {
   const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
   const attachments = [
@@ -344,76 +319,138 @@ test("returns no attachment for an instruction without one", (context) => {
   const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
   assert.equal(queue.admit(request(1)), "accepted");
   assert.deepEqual(queue.next().attachments, []);
+  assert.equal(queue.next(), null);
   queue.close();
 });
 
-test("migrates the single attachment column into a list", (context) => {
+test("persists the reply message identifier across a restart", (context) => {
   const path = databasePath(context);
-  const database = new DatabaseSync(path);
-  database.exec(`
-    CREATE TABLE instructions (
-      sequence INTEGER PRIMARY KEY,
-      update_identifier INTEGER NOT NULL UNIQUE,
-      message_identifier INTEGER NOT NULL,
-      session_key TEXT NOT NULL,
-      author_identifier INTEGER NOT NULL,
-      instruction TEXT NOT NULL,
-      attachment TEXT,
-      status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'uncertain', 'done', 'rejected')),
-      outcome TEXT,
-      created_at TEXT NOT NULL
-    );
-  `);
-  database
-    .prepare(
-      `INSERT INTO instructions
-         (update_identifier, message_identifier, session_key, author_identifier, instruction, attachment, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      1,
-      1001,
-      "-1001234567890:7",
-      42,
-      "instruction 1",
-      JSON.stringify({
-        fileIdentifier: "telegram-file",
-        fileUniqueIdentifier: "telegram-unique-file",
-        fileName: "portada.png",
-        mimeType: "image/png",
-        fileSize: 1200000,
-        origin: "message",
-      }),
-      "pending",
-      "2026-01-01T00:00:00.000Z",
-    );
-  database.close();
+  let queue = new AdmissionQueue(path, { maxPending: 10 });
+  assert.equal(
+    queue.admit(
+      request(1, { replyMessageIdentifier: 49, exactDirectReply: true }),
+    ),
+    "accepted",
+  );
+  queue.close();
+
+  queue = new AdmissionQueue(path, { maxPending: 10 });
+  const admitted = queue.next();
+  assert.equal(admitted.replyMessageIdentifier, 49);
+  assert.equal(admitted.exactDirectReply, true);
+  queue.close();
+});
+
+test("only stores a strict true marker with a reply identifier", (context) => {
+  const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
+  for (const [index, overrides] of [
+    { exactDirectReply: true },
+    { exactDirectReply: 1, replyMessageIdentifier: 49 },
+    { exactDirectReply: false, replyMessageIdentifier: 49 },
+  ].entries()) {
+    queue.admit(request(index + 1, overrides));
+    assert.equal(queue.next().exactDirectReply, false);
+    queue.complete(index + 1, "answered");
+  }
+  queue.close();
+});
+
+test("tells whether the same topic has intervening instructions", (context) => {
+  const queue = new AdmissionQueue(databasePath(context), { maxPending: 10 });
+  const sessionKey = "-1001234567890:7";
+  const excludingOutcome = "context_only";
+  // The update identifiers are not monotonic: the persisted sequence decides.
+  for (const updateIdentifier of [10, 4, 7, 9]) {
+    assert.equal(queue.admit(request(updateIdentifier)), "accepted");
+  }
+  assert.equal(queue.next().updateIdentifier, 10);
+  queue.complete(10, "answered");
+  assert.equal(queue.next().updateIdentifier, 4);
+  queue.complete(4, excludingOutcome);
+  assert.equal(queue.next().updateIdentifier, 7);
+  queue.complete(7, "answered");
+
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 10,
+      updateIdentifier: 7,
+      excludingOutcome,
+    }),
+    false,
+    "the excluded outcome does not count",
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 10,
+      updateIdentifier: 9,
+      excludingOutcome,
+    }),
+    true,
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 10,
+      updateIdentifier: 7,
+      excludingOutcome: "another_outcome",
+    }),
+    true,
+    "the excluded outcome is the caller's value",
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 10,
+      updateIdentifier: 7,
+    }),
+    true,
+    "omitting the excluded outcome fails closed",
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey: "-1001234567890:8",
+      afterUpdateIdentifier: 10,
+      updateIdentifier: 9,
+      excludingOutcome,
+    }),
+    true,
+    "another topic fails closed",
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 99,
+      updateIdentifier: 9,
+      excludingOutcome,
+    }),
+    true,
+    "a missing endpoint fails closed",
+  );
+  assert.equal(
+    queue.hasInterveningInstructions({
+      sessionKey,
+      afterUpdateIdentifier: 7,
+      updateIdentifier: 10,
+      excludingOutcome,
+    }),
+    true,
+    "an out-of-order pair fails closed",
+  );
+  queue.close();
+});
+
+test("opens a deployed database that keeps the old attachment column", (context) => {
+  const path = databasePath(context);
+  new AdmissionQueue(path, { maxPending: 10 }).close();
+  const deployed = new DatabaseSync(path);
+  deployed.exec("ALTER TABLE instructions ADD COLUMN attachment TEXT");
+  deployed.close();
 
   const queue = new AdmissionQueue(path, { maxPending: 10 });
-  assert.deepEqual(queue.next().attachments, [
-    {
-      fileIdentifier: "telegram-file",
-      fileUniqueIdentifier: "telegram-unique-file",
-      fileName: "portada.png",
-      mimeType: "image/png",
-      fileSize: 1200000,
-      origin: "message",
-    },
-  ]);
-  queue.complete(1, "answered");
-
-  const attachments = [
-    {
-      fileIdentifier: "telegram-file",
-      fileUniqueIdentifier: "telegram-unique-file",
-      fileName: "foto.jpg",
-      mimeType: "image/jpeg",
-      fileSize: 900000,
-      origin: "reply",
-    },
-  ];
-  assert.equal(queue.admit(request(2, { attachments })), "accepted");
-  assert.deepEqual(queue.next().attachments, attachments);
+  assert.equal(queue.admit(request(1)), "accepted");
+  assert.deepEqual(queue.next().attachments, []);
   queue.close();
 });
 

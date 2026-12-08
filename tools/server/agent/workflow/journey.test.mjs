@@ -1,78 +1,36 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { test } from "node:test";
-import { AdmissionQueue } from "telegram-pi-bridge/sessions";
+import { InspectableQueue as AdmissionQueue } from "../../../../packages/telegram-pi-bridge/test/inspectable-queue.mjs";
 import { AgentBridge } from "telegram-pi-bridge/telegram";
-import { CiWatchStore } from "../repository/ci-watch-store.mjs";
+import { PublicationStore } from "../repository/publication-store.mjs";
 import { GitHubTrust } from "../repository/github.mjs";
 import { openIdentifierNames } from "../repository/identifiers.mjs";
 import { savedNotice } from "../policy/development.mjs";
-import { createProjectRunner } from "./project-runner.mjs";
+import { createTestProjectRunner } from "./test-support/project-runner.mjs";
+import {
+  createGitRepository,
+  git,
+  useGitHubRemote,
+} from "../repository/test-support/git-repository.mjs";
+import { telegramStub } from "../../../../packages/telegram-pi-bridge/test/telegram-stub.mjs";
 
-const executeFile = promisify(execFile);
 const repository = "rboixaderg/mountain-runners";
 const githubToken = "ghp_synthetic_journey_token";
 const groupIdentifier = "-1001234567890";
 const botUsername = "mountain_agent_bot";
 const botIdentifier = 999;
 
-async function git(directory, argumentsList) {
-  const { stdout } = await executeFile("git", [
-    "-C",
-    directory,
-    "-c",
-    "user.name=Synthetic",
-    "-c",
-    "user.email=synthetic@example.test",
-    ...argumentsList,
-  ]);
-  return stdout.trim();
-}
-
 async function fixture(context) {
-  const directory = mkdtempSync(join(tmpdir(), "mr-agent-journey-"));
-  context.after(() =>
-    rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 5,
-      retryDelay: 100,
-    }),
-  );
-  const origin = join(directory, "origin.git");
-  const clone = join(directory, "repository");
-  await executeFile("git", ["init", "--bare", "--initial-branch=main", origin]);
-  await executeFile("git", ["clone", origin, clone]);
-  writeFileSync(join(clone, "README.md"), "synthetic\n");
-  await git(clone, ["add", "README.md"]);
-  await git(clone, ["commit", "-m", "chore: initial"]);
-  await git(clone, ["push", "origin", "main"]);
-  await git(clone, [
-    "remote",
-    "set-url",
-    "origin",
-    `https://github.com/${repository}.git`,
-  ]);
-  await git(clone, [
-    "config",
-    `url.${origin}.insteadOf`,
-    `https://github.com/${repository}.git`,
-  ]);
+  const paths = await createGitRepository(context, "mr-agent-journey-");
+  await useGitHubRemote(paths, repository);
+  const { directory, origin, repository: clone } = paths;
 
   return {
     directory,
     origin,
-    repository: realpathSync(clone),
+    repository: clone,
     worktrees: join(directory, "worktrees"),
     state: join(directory, "state"),
     sessions: join(directory, "sessions"),
@@ -89,7 +47,7 @@ function configFor(paths) {
     github: { token: githubToken, repository },
     model: {
       sandboxImage: "mountain-agent-pi:1.5.0",
-      providerEnvironmentVariables: [],
+      providerEnvironment: {},
     },
     paths: {
       repository: paths.repository,
@@ -128,19 +86,7 @@ test("a natural request reaches a pull request from Telegram", async (context) =
   const paths = await fixture(context);
   const config = configFor(paths);
 
-  const telegram = {
-    batches: [[instructionUpdate()]],
-    sent: [],
-    async getUpdates() {
-      return this.batches.shift() ?? [];
-    },
-    async getChatMember() {
-      return { status: "member" };
-    },
-    async sendMessage({ chatIdentifier, messageThreadIdentifier, text }) {
-      this.sent.push({ chatIdentifier, messageThreadIdentifier, text });
-    },
-  };
+  const telegram = telegramStub({ batches: [[instructionUpdate()]] });
 
   const apiCalls = [];
   const github = new GitHubTrust({
@@ -148,6 +94,10 @@ test("a natural request reaches a pull request from Telegram", async (context) =
     repository,
     fetchImpl: async (url, options) => {
       apiCalls.push({ url, options });
+      if (String(url).endsWith("/git/ref/heads/main")) {
+        const base = await git(paths.repository, ["rev-parse", "origin/main"]);
+        return { ok: true, json: async () => ({ object: { sha: base } }) };
+      }
       if (options.method === "GET") {
         return { ok: true, json: async () => [] };
       }
@@ -165,13 +115,14 @@ test("a natural request reaches a pull request from Telegram", async (context) =
   });
 
   mkdirSync(paths.state, { recursive: true });
-  const ciWatches = new CiWatchStore(join(paths.state, "ci-watch.sqlite"));
-  context.after(() => ciWatches.close());
-  const runner = createProjectRunner({
+  const publications = new PublicationStore(
+    join(paths.state, "ci-watch.sqlite"),
+  );
+  context.after(() => publications.close());
+  const runner = createTestProjectRunner({
     config,
-    classifyRequest: async () => ({ kind: "implementation" }),
     github,
-    ciWatches,
+    publications,
     runModel: async ({ worktreePath }) => {
       writeFileSync(join(worktreePath, "journey.txt"), "synthetic change\n");
       return { text: "Fet.\nSUMMARY: feat(agent): reach a pull request" };
@@ -214,7 +165,11 @@ test("a natural request reaches a pull request from Telegram", async (context) =
   );
   assert.match(telegram.sent[1].text, new RegExp(savedNotice, "u"));
   assert.doesNotMatch(telegram.sent[1].text, /SUMMARY|feat\(agent\)/u);
-  assert.equal(ciWatches.pending().length, 1, "the CI notice is durable");
+  assert.equal(
+    publications.pendingCiWatches().length,
+    1,
+    "the CI notice is durable",
+  );
 
   const names = openIdentifierNames(paths.state);
   const branch = `feat/agent-reach-a-pull-request-${names.changeSuffix(500)}`;
@@ -241,7 +196,9 @@ test("a natural request reaches a pull request from Telegram", async (context) =
       "",
       "## Canvis",
       "",
-      "- `journey.txt`",
+      "```",
+      '"journey.txt"',
+      "```",
       "",
       "## Validació",
       "",

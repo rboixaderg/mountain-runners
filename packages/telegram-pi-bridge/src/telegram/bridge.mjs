@@ -7,11 +7,12 @@
 
 import {
   classifyAlbum,
+  classifyCallback,
   classifyInstruction,
   isAlbumMember,
   verifyMembership,
 } from "./attribution.mjs";
-import { AlbumCollector } from "./albums.mjs";
+import { AlbumCollector, sessionKeyOf } from "./albums.mjs";
 import {
   attachmentMegabytes,
   attachmentRefusalDetail,
@@ -22,6 +23,7 @@ import { parseSessionKey } from "../sessions/identity.mjs";
 export const defaultBridgeMessages = {
   acknowledgement: (excerpt) =>
     `Instruction received. Working on "${excerpt}". The result will arrive in this topic.`,
+  callbackDenied: "This button is not available to you.",
   queueFull:
     "There is too much work queued right now, so this request did not start. Please try again when the current work finishes.",
   queueBlocked:
@@ -48,7 +50,7 @@ export const maximumAcknowledgementExcerptLength = 120;
 export const defaultMembershipTimeoutMilliseconds = 30 * 1000;
 
 // How long an album waits for the images that Telegram has not delivered yet.
-export const defaultAlbumWaitMilliseconds = 1000;
+const defaultAlbumWaitMilliseconds = 1000;
 
 // The number of already processed update identifiers kept in memory while the
 // offset waits for an unfinished album. A re-read of the same range skips them.
@@ -74,7 +76,12 @@ export function instructionExcerpt(
   if (text.length <= maximumLength) {
     return text;
   }
-  return `${text.slice(0, maximumLength - 1).trimEnd()}…`;
+  return `${cutAtCodePoint(text, maximumLength - 1).trimEnd()}…`;
+}
+
+// At most `length` UTF-16 units, never ending in half of a surrogate pair.
+function cutAtCodePoint(text, length) {
+  return text.slice(0, length).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
 function limitReport(report) {
@@ -82,7 +89,7 @@ function limitReport(report) {
   if (text.length <= maximumReportLength) {
     return text;
   }
-  return `${text.slice(0, maximumReportLength - 1)}…`;
+  return `${cutAtCodePoint(text, maximumReportLength - 1)}…`;
 }
 
 function sleep(milliseconds, signal) {
@@ -112,11 +119,14 @@ export class AgentBridge {
   #runInstruction;
   #runWhenIdle;
   #onServiceReport;
+  #shouldAcknowledge;
+  #callbackRefusal;
   #logger;
   #botIdentifier;
   #pollTimeoutSeconds;
   #backoffMilliseconds;
   #membershipTimeoutMilliseconds;
+  #disableLinkPreview;
   #albums;
   #sleep;
   #lastConsumed = null;
@@ -133,11 +143,14 @@ export class AgentBridge {
     runInstruction,
     onServiceReport = () => {},
     runWhenIdle = async () => false,
+    shouldAcknowledge = () => true,
+    callbackRefusal = () => undefined,
     botIdentifier,
     logger = () => {},
     pollTimeoutSeconds = 25,
     backoffMilliseconds = 5000,
     membershipTimeoutMilliseconds = defaultMembershipTimeoutMilliseconds,
+    disableLinkPreview = false,
     albumWaitMilliseconds = defaultAlbumWaitMilliseconds,
     now = () => Date.now(),
     sleepImpl = sleep,
@@ -153,11 +166,14 @@ export class AgentBridge {
     this.#runInstruction = runInstruction;
     this.#onServiceReport = onServiceReport;
     this.#runWhenIdle = runWhenIdle;
+    this.#shouldAcknowledge = shouldAcknowledge;
+    this.#callbackRefusal = callbackRefusal;
     this.#botIdentifier = botIdentifier;
     this.#logger = logger;
     this.#pollTimeoutSeconds = pollTimeoutSeconds;
     this.#backoffMilliseconds = backoffMilliseconds;
     this.#membershipTimeoutMilliseconds = membershipTimeoutMilliseconds;
+    this.#disableLinkPreview = disableLinkPreview;
     this.#sleep = sleepImpl;
     this.#albums = new AlbumCollector({
       now,
@@ -181,6 +197,7 @@ export class AgentBridge {
         messageThreadIdentifier: threadIdentifier,
         text: limitReport(text),
         signal,
+        ...(this.#disableLinkPreview ? { disableLinkPreview: true } : {}),
       });
     } catch (error) {
       this.#logger(
@@ -259,6 +276,56 @@ export class AgentBridge {
     );
   }
 
+  async #handleUpdate(update, { signal } = {}) {
+    if (update.callback_query === undefined) {
+      const classification = classifyInstruction(
+        update,
+        this.#classificationContext(),
+      );
+      await this.#handleClassification(classification, { signal });
+      return;
+    }
+
+    const callbackIdentifier = update.callback_query?.id;
+    if (typeof callbackIdentifier !== "string" || callbackIdentifier === "")
+      return;
+    let text = this.#messages.callbackDenied;
+    try {
+      const callback = classifyCallback(update, this.#classificationContext());
+      if (callback === null) return;
+      const membership = await verifyMembership({
+        telegram: this.#telegram,
+        groupIdentifier: this.#groupIdentifier,
+        authorIdentifier: callback.authorIdentifier,
+        signal: boundedSignal(
+          signal,
+          Math.min(3000, this.#membershipTimeoutMilliseconds),
+        ),
+      });
+      if (signal?.aborted) return;
+      if (!membership.verified) {
+        if (membership.reason === "membership_check_failed")
+          text = this.#messages.membershipUnavailable;
+        return;
+      }
+      text = this.#callbackRefusal(callback);
+      if (text !== undefined) return;
+      const admission = this.#queue.admit({ ...callback, instruction: "" });
+      this.#traceAdmission(admission, callback);
+      if (admission === "rejected_blocked") text = this.#messages.queueBlocked;
+      if (admission === "rejected_full") text = this.#messages.queueFull;
+    } finally {
+      try {
+        await this.#telegram.answerCallbackQuery({ callbackIdentifier, text });
+      } catch (error) {
+        this.#logger(
+          "callback_answer_failed",
+          error instanceof Error ? error.name : "unknown",
+        );
+      }
+    }
+  }
+
   async #handleClassification(classification, { signal } = {}) {
     if (
       classification.decision !== "instruction" &&
@@ -319,9 +386,14 @@ export class AgentBridge {
       authorIdentifier: classification.authorIdentifier,
       instruction: classification.text,
       attachments: classification.attachments,
+      replyMessageIdentifier: classification.replyMessageIdentifier,
+      exactDirectReply: classification.exactDirectReply,
     });
     this.#traceAdmission(admission, classification);
-    if (admission === "accepted") {
+    if (
+      admission === "accepted" &&
+      this.#shouldAcknowledge(classification) !== false
+    ) {
       await this.#reply(
         classification.sessionKey,
         this.#messages.acknowledgement(instructionExcerpt(classification.text)),
@@ -342,16 +414,6 @@ export class AgentBridge {
     }
   }
 
-  #sessionKeyOf(update) {
-    const message = update.message;
-    const chatIdentifier = message?.chat?.id;
-    const threadIdentifier = message?.message_thread_id;
-    if (chatIdentifier === undefined || typeof threadIdentifier !== "number") {
-      return null;
-    }
-    return `${chatIdentifier}:${threadIdentifier}`;
-  }
-
   #defer(update) {
     // A re-delivered update is already waiting: it never evicts an older entry.
     if (this.#deferred.has(update.update_id)) {
@@ -361,7 +423,7 @@ export class AgentBridge {
       const oldestUpdateIdentifier = this.#deferred.keys().next().value;
       const oldestUpdate = this.#deferred.get(oldestUpdateIdentifier);
       this.#deferred.delete(oldestUpdateIdentifier);
-      const sessionKey = this.#sessionKeyOf(oldestUpdate);
+      const sessionKey = sessionKeyOf(oldestUpdate);
       if (sessionKey !== null) {
         const watermark = this.#deferredOverflow.get(sessionKey);
         this.#deferredOverflow.set(sessionKey, {
@@ -382,7 +444,7 @@ export class AgentBridge {
   #oldestDeferredUpdateIdentifierForSession(sessionKey) {
     let oldest = this.#deferredOverflow.get(sessionKey)?.min ?? null;
     for (const update of this.#deferred.values()) {
-      if (this.#sessionKeyOf(update) !== sessionKey) {
+      if (sessionKeyOf(update) !== sessionKey) {
         continue;
       }
       if (oldest === null || update.update_id < oldest) {
@@ -405,7 +467,7 @@ export class AgentBridge {
       // the offset must still cover.
       for (const [updateIdentifier, update] of this.#deferred) {
         if (
-          this.#sessionKeyOf(update) === sessionKey &&
+          sessionKeyOf(update) === sessionKey &&
           updateIdentifier > watermark.min
         ) {
           this.#deferred.delete(updateIdentifier);
@@ -415,7 +477,7 @@ export class AgentBridge {
       return;
     }
     const deferred = [...this.#deferred.values()]
-      .filter((update) => this.#sessionKeyOf(update) === sessionKey)
+      .filter((update) => sessionKeyOf(update) === sessionKey)
       .toSorted((first, second) => first.update_id - second.update_id);
     for (const update of deferred) {
       if (signal?.aborted) {
@@ -426,19 +488,16 @@ export class AgentBridge {
       if (oldestAlbum !== null && oldestAlbum < update.update_id) {
         return;
       }
-      this.#deferred.delete(update.update_id);
       if (this.#processed.has(update.update_id)) {
+        this.#deferred.delete(update.update_id);
         continue;
       }
-      this.#rememberProcessed(update.update_id);
-      const classification = classifyInstruction(
-        update,
-        this.#classificationContext(),
-      );
-      await this.#handleClassification(classification, { signal });
+      await this.#handleUpdate(update, { signal });
       if (signal?.aborted) {
         return;
       }
+      this.#deferred.delete(update.update_id);
+      this.#rememberProcessed(update.update_id);
       this.#lastConsumed = Math.max(this.#lastConsumed ?? 0, update.update_id);
     }
   }
@@ -461,7 +520,7 @@ export class AgentBridge {
   // The offset covers the whole evicted range, page by page: only the update
   // that reaches the last evicted identifier ends the watermark.
   #advanceDeferredOverflow(update) {
-    const sessionKey = this.#sessionKeyOf(update);
+    const sessionKey = sessionKeyOf(update);
     if (sessionKey === null) {
       return;
     }
@@ -509,7 +568,6 @@ export class AgentBridge {
       ) {
         continue;
       }
-      this.#albums.remove(group.identifier);
       const classification = classifyAlbum(
         group.updates,
         this.#classificationContext(),
@@ -518,6 +576,7 @@ export class AgentBridge {
       if (signal?.aborted) {
         return;
       }
+      this.#albums.remove(group.identifier);
       // Telegram re-delivers every member at or above the offset. Remembering
       // all of them keeps an unchanged group from being collected again while
       // another album holds the offset behind it.
@@ -573,15 +632,12 @@ export class AgentBridge {
    * the same offset is read again on the next start.
    *
    * The images of an album are collected for a short bounded wait and become one
-   * instruction. Unrelated updates of the same batch are still admitted and can
-   * execute while that album waits; only the offset stays behind.
+   * instruction. Expired albums are admitted only after a batch, so images that
+   * arrived during slow work are read first. Unrelated updates of the same batch
+   * are still admitted and can execute while that album waits; only the offset
+   * stays behind.
    */
   async pollOnce({ signal } = {}) {
-    await this.#admitExpiredAlbums({ signal });
-    if (signal?.aborted) {
-      return 0;
-    }
-
     const offset = this.#queue.readOffset();
     const updates = await this.#telegram.getUpdates({
       offset,
@@ -605,23 +661,23 @@ export class AgentBridge {
         continue;
       }
       // A later message of an album's session waits behind the album; other
-      // sessions are not delayed.
-      const sessionKey = this.#sessionKeyOf(update);
-      if (sessionKey !== null && this.#albums.hasPendingSession(sessionKey)) {
+      // sessions are not delayed. An older message never waits for a newer
+      // album: that album waits for it.
+      const sessionKey = sessionKeyOf(update);
+      const oldestAlbum =
+        this.#albums.oldestUpdateIdentifierForSession(sessionKey);
+      if (oldestAlbum !== null && oldestAlbum < update.update_id) {
         this.#defer(update);
         continue;
       }
-      this.#deferred.delete(update.update_id);
-      this.#advanceDeferredOverflow(update);
-      this.#rememberProcessed(update.update_id);
-      const classification = classifyInstruction(
-        update,
-        this.#classificationContext(),
-      );
-      await this.#handleClassification(classification, { signal });
+      await this.#handleUpdate(update, { signal });
       if (signal?.aborted) {
         return consumed;
       }
+      // Only now is the update consumed: a failed admission is read again.
+      this.#deferred.delete(update.update_id);
+      this.#advanceDeferredOverflow(update);
+      this.#rememberProcessed(update.update_id);
       this.#lastConsumed = Math.max(this.#lastConsumed ?? 0, update.update_id);
       consumed += 1;
     }
@@ -742,13 +798,39 @@ export class AgentBridge {
     }
   }
 
-  /** Long-polling service loop. It returns only when the signal is aborted. */
-  async run({ signal } = {}) {
-    while (!signal?.aborted) {
+  // The reception loop tells the execution loop that a poll ended. A signal
+  // that arrives while the execution loop is busy is kept, so it is never lost.
+  #pollEnded = false;
+  #wakeExecution = () => {};
+
+  #notifyPollEnded() {
+    this.#pollEnded = true;
+    this.#wakeExecution();
+  }
+
+  async #waitForPoll(signal) {
+    if (!this.#pollEnded && !signal.aborted) {
+      await new Promise((resolve) => {
+        const finish = () => {
+          signal.removeEventListener("abort", finish);
+          this.#wakeExecution = () => {};
+          resolve();
+        };
+        this.#wakeExecution = finish;
+        signal.addEventListener("abort", finish, { once: true });
+      });
+    }
+    this.#pollEnded = false;
+  }
+
+  // Reception: read, verify, admit and acknowledge. It never waits for an
+  // instruction to finish, so a new message is acknowledged during a long turn.
+  async #receive(signal) {
+    while (!signal.aborted) {
       try {
         await this.pollOnce({ signal });
       } catch (error) {
-        if (signal?.aborted) {
+        if (signal.aborted) {
           return;
         }
         this.#logger(
@@ -757,12 +839,47 @@ export class AgentBridge {
         );
         await this.#sleep(this.#backoffMilliseconds, signal);
       }
-      while (!signal?.aborted) {
+      this.#notifyPollEnded();
+    }
+  }
+
+  // Execution: the only caller of `executeNext` and of the idle work, so one
+  // instruction or one unit of idle work runs at a time, in queue order.
+  async #execute(signal) {
+    while (!signal.aborted) {
+      await this.#waitForPoll(signal);
+      while (!signal.aborted) {
         await this.#drain({ signal });
         if (!(await this.#runIdleWork({ signal }))) {
           break;
         }
       }
+    }
+  }
+
+  /**
+   * Service loop. Reception and execution run concurrently: polling continues
+   * while an instruction runs, and execution stays single and FIFO. It returns
+   * when the signal is aborted. If one loop fails, the other one stops too and
+   * the error is raised.
+   */
+  async run({ signal } = {}) {
+    const failure = new AbortController();
+    const loopSignal = signal
+      ? AbortSignal.any([signal, failure.signal])
+      : failure.signal;
+    const stopOnFailure = (loop) =>
+      loop.catch((error) => {
+        failure.abort();
+        throw error;
+      });
+    const results = await Promise.allSettled([
+      stopOnFailure(this.#receive(loopSignal)),
+      stopOnFailure(this.#execute(loopSignal)),
+    ]);
+    const rejected = results.find((result) => result.status === "rejected");
+    if (rejected) {
+      throw rejected.reason;
     }
   }
 }

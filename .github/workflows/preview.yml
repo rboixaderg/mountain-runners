@@ -1,11 +1,9 @@
 name: Preview
 
 # Untrusted build + trusted publication of pull request previews (T6.3),
-# triggered on demand: a `/preview` comment on the pull request from a
-# repository collaborator (verified via the API — the explicit maintainer
-# authorization), a manual workflow_dispatch with the pull number, or the
-# `preview` label on the pull request (labeled, then every push) set by a user
-# with write access. `pull_request_target` runs this file from `main`: never
+# authorized by the `preview` label (when added, on each push, or on manual
+# retry). The actor must have write access.
+# `pull_request_target` runs this file from `main`: never
 # switch it to `pull_request`, which would run the version of the branch with
 # the secrets of the unprotected `previews` environment.
 #
@@ -19,11 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       pull_number:
-        description: Pull request number to publish
+        description: Pull request number to retry (requires the preview label)
         required: true
         type: string
-  issue_comment:
-    types: [created]
   pull_request_target:
     types: [labeled, synchronize]
 
@@ -54,7 +50,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: Resolve the publish request
         id: resolve
         env:
@@ -92,27 +88,23 @@ jobs:
         with:
           version: 10.33.0
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           # The build runs pull request code: it never restores or saves a cache.
           package-manager-cache: false
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Install Playwright browsers
-        run: pnpm exec playwright install --with-deps chromium firefox webkit
       - name: Resolve editorial date (Europe/Madrid)
         run: echo "BUILD_TODAY=$(TZ=Europe/Madrid date +%F)" >> "$GITHUB_ENV"
-      - name: Run the full quality gate in the untrusted context
-        run: pnpm validate
+      # The Validate job of the Quality workflow is the required full gate that
+      # protects main. This untrusted job runs only the fast checks (ADR 0012).
+      - name: Run the fast checks in the untrusted context
+        run: pnpm check:local
       - name: Build and verify the preview artifact
         env:
           PUBLIC_PREVIEW: "true"
         run: node tools/preview/build-artifact.mjs
-      - name: Verify preview-only pages
-        env:
-          PUBLIC_PREVIEW: "true"
-        run: pnpm exec playwright test apps/web/e2e/preview.spec.ts apps/web/e2e/posts.spec.ts
       - name: Upload preview artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -146,7 +138,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       - name: Download the preview artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -155,6 +147,7 @@ jobs:
       - name: Publish the verified preview
         env:
           PREVIEW_PULL_NUMBER: ${{ needs.authorize.outputs.pull_number }}
+          PREVIEW_AUTHORIZED_SHA: ${{ needs.authorize.outputs.head_sha }}
           ARTIFACT_DIRECTORY: artifacts/preview
           PREVIEW_HOST: ${{ vars.PREVIEW_HOST }}
           PREVIEW_DEPLOY_USER: ${{ vars.PREVIEW_DEPLOY_USER }}
