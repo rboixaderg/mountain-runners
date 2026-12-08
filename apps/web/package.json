@@ -14,12 +14,12 @@
     "typecheck:generated": "MR_PARAGLIDE_PREGENERATED=1 astro check"
   },
   "dependencies": {
-    "@inlang/paraglide-js": "3.2.2",
-    "@inlang/plugin-message-format": "4.6.0",
+    "@inlang/paraglide-js": "3.5.0",
+    "@inlang/plugin-message-format": "4.6.3",
     "@tailwindcss/vite": "4.3.5",
-    "astro": "7.4.13",
+    "astro": "7.4.14",
     "remark-parse": "11.0.0",
-    "sharp": "0.35.5",
+    "sharp": "0.35.6",
     "tailwindcss": "4.3.5",
     "unified": "11.0.5",
     "yaml": "2.9.1",
@@ -31,7 +31,7 @@
     "@types/mdast": "4.0.4",
     "jsdom": "31.0.1",
     "typescript": "6.0.3",
-    "vite": "8.3.8",
-    "vitest": "5.1.1"
+    "vite": "8.4.1",
+    "vitest": "5.1.2"
   }
 }
