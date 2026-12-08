@@ -8,7 +8,7 @@ const mobileViewport = { width: 320, height: 720 };
 // to both build and browser tests; direct invocations should do the same.
 const siteOrigin =
   process.env.PUBLIC_SITE_ORIGIN ?? "https://mountainrunners.cat";
-const buildToday = process.env.BUILD_TODAY ?? "2026-08-04";
+const buildToday = process.env.BUILD_TODAY ?? "2026-12-08";
 
 // Workers inherit this process environment, so the tests read the same origin
 // and reference date that the preview server and the build used.
