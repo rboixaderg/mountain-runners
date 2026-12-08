@@ -49,11 +49,23 @@ terminador TLS i servidor de la release activa. L'accés SSH és només amb clau
 Hetzner només ha d'obrir 22, 80 i 443. La web estàtica i la futura API de xat
 es mantenen com a unitats de desplegament separades.
 
+Per trobar el destí SSH, consulta `DEPLOY_HOST` a l'entorn `production` de
+GitHub. Amb `gh` autenticat i permisos per llegir la variable:
+
+```sh
+gh variable get DEPLOY_HOST --env production --repo rboixaderg/mountain-runners
+```
+
+El valor no és secret: l'adreça és pública al DNS. No el copiïs als documents,
+perquè el destí pot canviar i la variable és la font. Per a l'accés
+administratiu, connecta com a `root` amb clau i verifica la clau del servidor
+abans de connectar.
+
 ### Identitats
 
 | Identitat           | Rol                                                                                                                              |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Persona mantenidora | Usuari administratiu no `root` amb `sudo` (accés per SSH amb clau; host key verificat)                                           |
+| Persona mantenidora | `root` per SSH només amb clau (`PermitRootLogin prohibit-password`, sense contrasenya; host key verificat)                       |
 | `mountain-deploy`   | Usuari de sistema amb shell restringit (gate + `receive` a `incoming/`); clau SSH amb `command="mountain-ssh-gate"` i `restrict` |
 | Daemon de releases  | Servei systemd com a `root` (`mountain-release.service`); únic escriptor de releases, registre i `current`                       |
 | `preview-deploy`    | Usuari compartit per totes les previews ([usuari i directori](previews.md#usuari-i-directori-de-previews))                       |
@@ -117,7 +129,7 @@ flowchart TB
   Current --> Releases
   Caddy --> Logs
   Caddyfile -.->|"config; el daemon no hi escriu"| Caddy
-  Mantenidora -->|"SSH admin + sudo"| sshd
+  Mantenidora -->|"SSH root amb clau"| sshd
   Actions -->|"SSH receive + mountain-release / mountain-preview"| DeployKey
   DeployKey -->|"SSH forced command"| sshd
   sshd --> Gate
