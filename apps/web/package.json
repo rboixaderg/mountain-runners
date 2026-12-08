@@ -14,7 +14,7 @@
     "typecheck:generated": "MR_PARAGLIDE_PREGENERATED=1 astro check"
   },
   "dependencies": {
-    "@inlang/paraglide-js": "3.2.2",
+    "@inlang/paraglide-js": "3.5.0",
     "@inlang/plugin-message-format": "4.6.3",
     "@tailwindcss/vite": "4.3.5",
     "astro": "7.4.14",
