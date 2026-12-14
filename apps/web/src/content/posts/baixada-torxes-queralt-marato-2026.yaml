@@ -1,0 +1,39 @@
+id: baixada-torxes-queralt-marato-2026
+type: news
+published: false
+slug:
+  ca: baixada-torxes-queralt-marato-2026
+title:
+  ca: 250 persones baixen de Queralt amb torxes i recapten 1.778,82 euros per La Marató
+summary:
+  ca: La Baixada de Torxes de Queralt del 13 de desembre va reunir 250 participants i va recaptar 1.778,82 euros per a La Marató de TV3, dedicada a les malalties neurodegeneratives i neuromusculars.
+lead:
+  ca: 250 persones van baixar de Queralt amb torxes el 13 de desembre a la Baixada de Torxes de Queralt. Les inscripcions i els donatius van sumar 1.778,82 euros, que es destinen a La Marató de TV3. Aquest any, La Marató finança la investigació de les malalties neurodegeneratives i neuromusculars.
+sections:
+  - heading:
+      ca: Com va anar
+    body:
+      ca: |-
+        Ens vam trobar a les 16 h al Convent de Sant Francesc, davant del photocall del Mercat del Regal. Una part dels participants va pujar a peu fins a Queralt. La resta va agafar l'autobús al passeig de la Pau.
+
+        Davant del Santuari de Queralt vam repartir les torxes, vam explicar com faríem la baixada i vam començar a baixar tots junts.
+  - heading:
+      ca: Qui ho va organitzar
+    body:
+      ca: La baixada la van organitzar el Club Atlètic Berga, el Club Esquí Berguedà, el JAB Berga i Mountain Runners, juntament amb Berga Comercial i l'Ajuntament de Berga. També hi van col·laborar Alsa, Domènec Roca, Forn Can Curtichs, Pabevsa i Òmnium Berguedà.
+  - heading:
+      ca: Gràcies
+    body:
+      ca: Gràcies a totes les persones que vau pujar, baixar i fer el vostre donatiu, i a les entitats i empreses que ho van fer possible.
+author:
+  type: organization
+  name: Mountain Runners
+createdAt: 2026-12-14
+cover:
+  resource:
+    kind: local
+    path: src/content-assets/posts/baixada-torxes-queralt-marato-2026/baixada-torxes.jpg
+  alt:
+    ca: Participants de la Baixada de Torxes baixant de nit per un camí amb barana de fusta, amb les torxes enceses i els llums de Berga al fons.
+  attribution:
+    ca: Mountain Runners
