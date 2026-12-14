@@ -1,0 +1,36 @@
+id: baixada-torxes-queralt-marato-2026
+type: news
+published: true
+publishedAt: 2026-12-14T11:26:32+01:00
+slug:
+  ca: baixada-torxes-queralt-marato-2026
+title:
+  ca: La Baixada de Torxes de Queralt recapta 1.778,82 euros per a La Marató de TV3
+summary:
+  ca: La Baixada de Torxes de Queralt, celebrada el 13 de desembre, va reunir 250 participants i va recaptar 1.778,82 euros per a La Marató de TV3, dedicada a la recerca en malalties neurodegeneratives i neuromusculars.
+lead:
+  ca: La Baixada de Torxes de Queralt va reunir 250 participants el 13 de desembre. La recaptació de les inscripcions i els donatius va ser de 1.778,82 euros, que es destinen a La Marató de TV3. L'edició d'enguany de La Marató està dedicada a la recerca en malalties neurodegeneratives i neuromusculars.
+sections:
+  - heading:
+      ca: Desenvolupament de l'activitat
+    body:
+      ca: |-
+        La concentració va ser a les 16 h al Convent de Sant Francesc de Berga, davant del photocall del Mercat del Regal. Des d'aquest punt, una part dels participants va pujar a peu fins al Santuari de Queralt, i la resta hi va pujar amb l'autobús, que es prenia al passeig de la Pau.
+
+        Davant del santuari, l'organització va repartir les torxes i va donar les indicacions per a la baixada, que els participants van fer de nit amb les torxes enceses.
+  - heading:
+      ca: Organització i col·laboracions
+    body:
+      ca: L'activitat va ser organitzada pel Club Atlètic Berga, el Club Esquí Berguedà, el JAB Berga i Mountain Runners, amb Berga Comercial i l'Ajuntament de Berga. Hi van col·laborar Alsa, Domènec Roca, Forn Can Curtichs, Pabevsa i Òmnium Berguedà. Les entitats organitzadores agraeixen la participació de totes les persones inscrites i les aportacions rebudes.
+author:
+  type: organization
+  name: Mountain Runners
+createdAt: 2026-12-14
+cover:
+  resource:
+    kind: local
+    path: src/content-assets/posts/baixada-torxes-queralt-marato-2026/baixada-torxes.jpg
+  alt:
+    ca: Participants de la Baixada de Torxes baixant de nit per un camí amb barana de fusta, amb les torxes enceses i els llums de Berga al fons.
+  attribution:
+    ca: Mountain Runners
