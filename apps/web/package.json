@@ -15,9 +15,9 @@
   },
   "dependencies": {
     "@inlang/paraglide-js": "3.5.0",
-    "@inlang/plugin-message-format": "4.6.3",
+    "@inlang/plugin-message-format": "4.6.4",
     "@tailwindcss/vite": "4.3.5",
-    "astro": "7.4.14",
+    "astro": "7.5.0",
     "remark-parse": "11.0.0",
     "sharp": "0.35.6",
     "tailwindcss": "4.3.5",
