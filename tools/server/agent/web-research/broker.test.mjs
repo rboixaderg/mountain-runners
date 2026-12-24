@@ -494,3 +494,34 @@ test("source recording failure and invalid HTML never return web content", async
     unavailable,
   );
 });
+
+async function readHtml(testContext, body) {
+  network(testContext, [page(body)]);
+  const url = "https://public.example/page";
+  return createWebResearch({ ...config, publicUrls: [url] })(
+    { operation: "read", input: url, privateData: false },
+    context(),
+  );
+}
+
+test("reads the text around tags with attributes, quotes and self-closing forms", async (testContext) => {
+  const result = await readHtml(
+    testContext,
+    `<!doctype html><p class="a > b" title='c > d' hidden>One</p ><br/><br /><img src=x\n/>Two<A\tHREF="/x">Three</A>`,
+  );
+  assert.equal(result.data.text, "One Two Three");
+});
+
+test("rejects tags that never close", async (testContext) => {
+  for (const body of ["<p", "<p class", '<p class="a>text', "<p/ >text"]) {
+    assert.deepEqual(await readHtml(testContext, body), unavailable, body);
+    testContext.mock.restoreAll();
+  }
+});
+
+test("the cost of an incomplete tag stays proportional to its length", async (testContext) => {
+  const started = performance.now();
+  const result = await readHtml(testContext, `<p${" ".repeat(4_000)}`);
+  assert.deepEqual(result, unavailable);
+  assert.ok(performance.now() - started < 1_000);
+});

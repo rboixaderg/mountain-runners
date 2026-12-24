@@ -79,8 +79,10 @@ function extractText(text, contentType) {
       position = start + doctype[0].length;
       continue;
     }
+    // No two parts of this expression match the same character, so an incomplete
+    // tag fails in time proportional to its length.
     const tag =
-      /^<\/?[a-z][a-z\d:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?>/iu.exec(
+      /^<\/?[a-z][a-z\d:-]*(?:\s(?:[^>"']|"[^"]*"|'[^']*')*|\/)?>/iu.exec(
         text.slice(start),
       );
     if (!tag) throw new Error("Invalid HTML");
