@@ -263,14 +263,15 @@ export class PublicationStore {
    * The delivered preview of the latest publication of the topic, independently
    * of its CI notice, or undefined. A latest publication whose preview is still
    * pending, ended another way or kept no usable identifier has none, and
-   * nothing falls back to an earlier one.
+   * nothing falls back to an earlier one. A reconciled publication is recorded
+   * late, so this orders by update and not by creation time.
    */
   deliveredPreview(sessionKey) {
     const row = this.#database
       .prepare(
         `SELECT * FROM publications
          WHERE session_key = ? AND ci_state IS NOT NULL
-         ORDER BY created_at DESC, update_identifier DESC LIMIT 1`,
+         ORDER BY update_identifier DESC LIMIT 1`,
       )
       .get(sessionKey);
     return row?.preview_state === previewStates.confirmed &&
