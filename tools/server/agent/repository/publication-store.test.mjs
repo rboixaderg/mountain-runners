@@ -285,6 +285,25 @@ test("never falls back from the latest publication to an earlier preview", (cont
   store.close();
 });
 
+test("a publication recorded late never replaces the preview of a newer update", (context) => {
+  const store = new PublicationStore(fixture(context));
+  context.after(() => store.close());
+  store.record({ ...request, updateIdentifier: 14, pullRequestNumber: 44 });
+  confirm(store, 14, request.commitSha, 78);
+  // A reconciled publication is recorded late.
+  store.record({
+    ...request,
+    updateIdentifier: 13,
+    pullRequestNumber: 43,
+    commitSha: newerCommit,
+  });
+  confirm(store, 13, newerCommit, 79);
+
+  const delivered = store.deliveredPreview(request.sessionKey);
+  assert.equal(delivered.update_identifier, 14);
+  assert.equal(delivered.pull_request_number, 44);
+});
+
 test("a notice identifier a row cannot use never makes it a delivered preview", (context) => {
   const store = new PublicationStore(fixture(context));
   store.record(request);
