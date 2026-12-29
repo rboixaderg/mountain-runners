@@ -69,6 +69,7 @@ export async function makeNormalArchive(destination, files) {
       "tar",
       ["-czf", destination, "-C", sourceDirectory, ...names],
       {
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
         encoding: "utf8",
       },
     );

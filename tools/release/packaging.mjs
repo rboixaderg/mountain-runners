@@ -151,7 +151,12 @@ function buildArchive(distDirectory, fileListPath, archivePath) {
       "--files-from",
       fileListPath,
     ],
-    { cwd: rootDirectory, stdio: "inherit" },
+    {
+      cwd: rootDirectory,
+      // macOS tar would add "._" files that are not in the manifest.
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+      stdio: "inherit",
+    },
   );
   if (result.status !== 0) {
     throw new Error(`Archive creation failed with status ${result.status}.`);
