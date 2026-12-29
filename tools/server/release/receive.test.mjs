@@ -190,7 +190,7 @@ test("receive then install through the gate activates the uploaded artifact", as
       const packed = spawnSync(
         "tar",
         ["-czf", archiveSource, "-C", sourceDirectory, "index.html"],
-        { encoding: "utf8" },
+        { env: { ...process.env, COPYFILE_DISABLE: "1" }, encoding: "utf8" },
       );
       assert.equal(packed.status, 0, packed.stderr);
       const archiveBuffer = await readFile(archiveSource);
