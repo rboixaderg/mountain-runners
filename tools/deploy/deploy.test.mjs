@@ -58,7 +58,7 @@ async function withArtifact(
         sourceDirectory,
         "index.html",
       ],
-      { encoding: "utf8" },
+      { env: { ...process.env, COPYFILE_DISABLE: "1" }, encoding: "utf8" },
     );
     assert.equal(packed.status, 0, packed.stderr);
     const manifest = {
