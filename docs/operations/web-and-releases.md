@@ -257,9 +257,13 @@ sudo mountain-release activate <commit>
 
 La identitat de desplegament executa les mateixes operacions a través del gate
 SSH (forçat al daemon), que tokenitza sense shell. El daemon valida tots els
-arguments i no permet cap altra ordena. `install` rebutja paths absoluts,
-`..`, symlinks, hardlinks, dispositius, fitxers duplicats, qualsevol tipus
-inesperat i qualsevol arxiu que superi els límits aprovats (128 MiB expandits,
+arguments i no permet cap altra ordre. Tanca la connexió si no rep una petició
+completa en 30 segons. Un cop rebuda, aquest termini no limita l'operació.
+
+`install` exigeix que l'arxiu i el manifest d'entrada siguin fitxers regulars,
+no enllaços simbòlics. Dins de l'arxiu, rebutja rutes absolutes, `..`, enllaços
+simbòlics, enllaços durs, dispositius, fitxers duplicats i tipus inesperats.
+També rebutja qualsevol arxiu que superi els límits aprovats (128 MiB expandits,
 5.000 entrades, arxiu comprimit màxim 256 MiB); verifica tots els digests
 contra el manifest i, en cas de fallada, elimina la release incompleta sense
 tocar el punter actiu. En cas d'èxit consumeix l'arxiu i el manifest, de manera
