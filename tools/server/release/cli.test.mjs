@@ -660,6 +660,27 @@ test("the SSH gate rejects metacharacters and the daemon rejects bad arguments",
   });
 });
 
+test("the release daemon requires an object request and remains responsive", async () => {
+  await withReleaseRoot(async (root) => {
+    await withDaemon(root, async (socketPath) => {
+      const invalid = JSON.parse(await requestDaemon(socketPath, "[]"));
+      assert.deepEqual(invalid, {
+        ok: false,
+        message: "The request must be a JSON object.",
+      });
+
+      const valid = JSON.parse(
+        await requestDaemon(
+          socketPath,
+          JSON.stringify({ command: "list", args: [] }),
+        ),
+      );
+      assert.equal(valid.ok, true);
+      assert.equal(typeof valid.message, "string");
+    });
+  });
+});
+
 test("the release daemon rejects malformed requests and maps no-eligible to exit 3", async () => {
   await withReleaseRoot(async (root) => {
     await withDaemon(root, async (socketPath) => {
