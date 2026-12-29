@@ -69,7 +69,7 @@ export async function performInstall(archivePath, manifestPath) {
 
     await mkdir(releaseDirectory, { recursive: true });
     try {
-      extractArchive(archiveBuffer, releaseDirectory);
+      extractArchive(archiveEntries, releaseDirectory);
       await verifyReleaseDigests(releaseDirectory, manifest.files);
     } catch (error) {
       // A failed install must leave no incomplete release behind.

@@ -6,100 +6,203 @@
 // hardlinks, devices, FIFOs, unexpected types, duplicate entries and any entry
 // exceeding the approved size/count limits are all rejected.
 //
-// Listing and extraction both consume the same in-memory buffer through
-// stdin, so the bytes validated are exactly the bytes extracted (no TOCTOU
-// window between listing and extraction). After extraction the tree is walked
+// The archive is decompressed once, within a fixed bound, and its headers are
+// read here. The files are written from those same validated entries, so what is
+// validated is exactly what is extracted. After extraction the tree is walked
 // again and every file digest is compared against the manifest, so the
 // extracted set must match the manifest set exactly.
 
-import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  futimesSync,
+  mkdirSync,
+  openSync,
+  writeFileSync,
+} from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { approvedLimits } from "./config.mjs";
 import { isSafeRelativePath, sha256OfFile } from "./manifest.mjs";
 
-// Type flag shown as the first character of a `tar -tv` mode string.
 const entryTypes = Object.freeze({
-  regular: "-",
-  directory: "d",
-  symlink: "l",
-  hardlink: "h",
-  characterDevice: "c",
-  blockDevice: "b",
-  fifo: "p",
+  regular: "0",
+  directory: "5",
 });
-
-// GNU tar lists dates as "2026-08-16 13:45" (optionally with seconds) and
-// owners as a single "user/group" token; BSD tar lists "Aug 16 13:45" (or
-// "Aug 16  2025" for old files) with separate user and group fields and a link
-// count. Both are parsed by locating the date and name from the right of the
-// line, so the same validation runs on developer machines and on the Debian
-// server; any line that matches neither format aborts the install (fail
-// closed).
-const datePatternSource =
-  "\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(?::\\d{2})?" +
-  "|[A-Z][a-z]{2}\\s+\\d{1,2}\\s+(?:\\d{2}:\\d{2}|\\d{4})";
-const modePattern = /^[bcdlhp-][rwxStT-]{9}$/u;
+const blockSize = 512;
+// Extended records only carry a long path here, plus attributes that are not
+// installed.
+const maxExtensionBytes = 64 * 1024;
+// Everything a valid archive can hold besides file contents: headers, long
+// paths and padding for every entry, and the end-of-archive record.
+const maxTarBytes =
+  approvedLimits.maxExpandedBytes +
+  approvedLimits.maxFileCount * 8 * blockSize +
+  20 * blockSize;
+const ignoredPaxKeys =
+  /^(?:[amc]time|(?:LIBARCHIVE|SCHILY)\.xattr\..+|LIBARCHIVE\.creationtime)$/u;
 
 // Minimum on-disk cost charged per directory entry so that a directory bomb
 // cannot bypass the approved expanded-size limit.
 const directoryEntryOverhead = 512;
 
-function runTar(args, input) {
-  const result = spawnSync("tar", args, {
-    encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
-    input,
-  });
-  if (result.status !== 0) {
-    const diagnostics = result.stderr?.trim() || "unknown tar error";
-    throw new Error(`tar failed (${diagnostics}).`);
-  }
-  return result;
-}
-
-export function listArchiveEntries(archiveBuffer) {
-  const result = runTar(
-    ["--list", "--verbose", "--gzip", "--file", "-"],
-    archiveBuffer,
-  );
-  const entries = [];
-  for (const [lineIndex, line] of result.stdout.split("\n").entries()) {
-    if (line.trim() === "") {
-      continue;
-    }
-    const entry = parseListingLine(line);
-    if (entry === null) {
+function decompress(archiveBuffer) {
+  try {
+    return gunzipSync(archiveBuffer, { maxOutputLength: maxTarBytes });
+  } catch (error) {
+    if (error.code === "ERR_BUFFER_TOO_LARGE") {
       throw new Error(
-        `Cannot parse archive listing line ${lineIndex + 1}: ${JSON.stringify(line)}.`,
+        `Artifact exceeds the approved expanded size limit: the archive holds more than ${maxTarBytes} bytes.`,
+        { cause: error },
       );
     }
-    entries.push(entry);
+    throw new Error(`Cannot decompress the archive: ${error.message}.`, {
+      cause: error,
+    });
+  }
+}
+
+// Reads every entry of the archive with its content. Only the formats that GNU
+// tar and BSD tar write for an artifact are read; anything else is refused.
+export function listArchiveEntries(archiveBuffer) {
+  const tar = decompress(archiveBuffer);
+  const entries = [];
+  let expandedBytes = 0;
+  let longName;
+  let offset = 0;
+  while (true) {
+    const header = tar.subarray(offset, offset + blockSize);
+    if (header.length < blockSize) {
+      throw new Error("The archive has no end-of-archive record.");
+    }
+    if (isZeroFilled(header)) {
+      break;
+    }
+    const entry = parseHeader(header);
+    offset += blockSize;
+
+    const isExtension = entry.rawType === "L" || entry.rawType === "x";
+    if (isExtension && entry.size > maxExtensionBytes) {
+      throw new Error("The archive has an oversized extended header.");
+    }
+    if (!isExtension) {
+      expandedBytes += entry.size;
+      assertWithinApprovedLimits(entries.length + 1, expandedBytes);
+    }
+    const content = tar.subarray(offset, offset + entry.size);
+    if (content.length !== entry.size) {
+      throw new Error("The archive is truncated.");
+    }
+    offset += Math.ceil(entry.size / blockSize) * blockSize;
+
+    if (isExtension) {
+      const name =
+        entry.rawType === "L" ? readText(content) : readPaxPath(content);
+      if (name !== undefined) {
+        if (longName !== undefined) {
+          throw new Error("The archive names one entry more than once.");
+        }
+        longName = name;
+      }
+      continue;
+    }
+    entries.push({ ...entry, rawName: longName ?? entry.rawName, content });
+    longName = undefined;
+  }
+  if (longName !== undefined || !isZeroFilled(tar.subarray(offset))) {
+    throw new Error("The archive has data after its last entry.");
   }
   return entries;
 }
 
-function parseListingLine(line) {
-  const dateMatch = new RegExp(`(${datePatternSource})\\s+(.+)$`, "u").exec(
-    line,
-  );
-  if (dateMatch === null) {
-    return null;
+function parseHeader(header) {
+  // The checksum counts its own field as spaces.
+  let checksum = 8 * 0x20;
+  for (const [index, byte] of header.entries()) {
+    if (index < 148 || index >= 156) {
+      checksum += byte;
+    }
   }
-  const tokens = line.slice(0, dateMatch.index).trim().split(/\s+/u);
-  const mode = tokens[0];
-  if (mode === undefined || !modePattern.test(mode)) {
-    return null;
+  if (checksum !== readOctal(header, 148, 8)) {
+    throw new Error("The archive has a header with an invalid checksum.");
   }
-  const size = Number.parseInt(tokens[tokens.length - 1], 10);
-  if (!Number.isInteger(size) || size < 0) {
-    return null;
+  const magic = header.toString("latin1", 257, 265);
+  if (magic !== "ustar\u000000" && magic !== "ustar  \u0000") {
+    throw new Error("The archive has a header in an unsupported format.");
   }
+  const name = readText(header.subarray(0, 100));
+  // Only the POSIX format keeps a path prefix in this field.
+  const prefix = magic.startsWith("ustar\u0000")
+    ? readText(header.subarray(345, 500))
+    : "";
   return {
-    rawType: mode[0],
-    size,
-    rawName: dateMatch[2].trim(),
+    rawType: header[156] === 0 ? "0" : String.fromCharCode(header[156]),
+    rawName: prefix === "" ? name : `${prefix}/${name}`,
+    mode: readOctal(header, 100, 8) & 0o777,
+    size: readOctal(header, 124, 12),
+    modifiedAt: readOctal(header, 136, 12),
   };
+}
+
+function readOctal(header, start, length) {
+  const text = header.toString("latin1", start, start + length);
+  const digits = /^([0-7]+)[ \0]*$/u.exec(text);
+  if (digits === null) {
+    throw new Error("The archive has a header with an invalid number.");
+  }
+  return Number.parseInt(digits[1], 8);
+}
+
+function readText(bytes) {
+  const end = bytes.indexOf(0);
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      end === -1 ? bytes : bytes.subarray(0, end),
+    );
+  } catch (error) {
+    throw new Error("The archive has a name that is not valid UTF-8.", {
+      cause: error,
+    });
+  }
+}
+
+// Reads the "<length> <key>=<value>\n" records of a pax header. A key that
+// changes how an entry is read, other than its path, is refused.
+function readPaxPath(content) {
+  let path;
+  let position = 0;
+  while (position < content.length) {
+    const prefix = /^([1-9]\d{0,5}) ([^=\n]+)=/u.exec(
+      content.toString("latin1", position, position + 512),
+    );
+    const end = position + Number(prefix?.[1]);
+    const valueStart = position + (prefix?.[0].length ?? 0);
+    if (
+      prefix === null ||
+      end > content.length ||
+      valueStart >= end ||
+      content[end - 1] !== 0x0a
+    ) {
+      throw new Error("The archive has a malformed extended header.");
+    }
+    if (prefix[2] === "path") {
+      const value = content.subarray(valueStart, end - 1);
+      if (path !== undefined || value.includes(0)) {
+        throw new Error("The archive has a malformed extended header.");
+      }
+      path = readText(value);
+    } else if (!ignoredPaxKeys.test(prefix[2])) {
+      throw new Error(
+        `The archive has an unsupported extended header: ${JSON.stringify(prefix[2])}.`,
+      );
+    }
+    position = end;
+  }
+  return path;
+}
+
+function isZeroFilled(bytes) {
+  return bytes.every((byte) => byte === 0);
 }
 
 export function validateArchiveEntries(entries) {
@@ -128,10 +231,13 @@ export function validateArchiveEntries(entries) {
       filesByName.set(name, entry.size);
       expandedBytes += entry.size;
     } else if (entry.rawType === entryTypes.directory) {
+      if (entry.size !== 0) {
+        throw new Error(`Archive directory ${name} has a non-zero size.`);
+      }
       expandedBytes += directoryEntryOverhead;
     } else {
       throw new Error(
-        `Archive entry ${name} has an unsupported type (${entry.rawType}); only regular files and directories are allowed.`,
+        `Archive entry ${name} has an unsupported type (${JSON.stringify(entry.rawType)}); only regular files and directories are allowed.`,
       );
     }
   }
@@ -176,20 +282,28 @@ export function assertManifestMatchesArchive(
   }
 }
 
-export function extractArchive(archiveBuffer, destinationDirectory) {
-  runTar(
-    [
-      "--extract",
-      "--gzip",
-      "--file",
-      "-",
-      "--directory",
+// Writes the entries that validateArchiveEntries accepted. A file is always
+// created, never replaced, and keeps the permissions the umask allows and its
+// modification time, which Caddy uses for caching.
+export function extractArchive(entries, destinationDirectory) {
+  for (const entry of entries) {
+    const path = join(
       destinationDirectory,
-      "--no-same-owner",
-      "--no-same-permissions",
-    ],
-    archiveBuffer,
-  );
+      normalizeEntryName(entry.rawName, entry.rawType),
+    );
+    if (entry.rawType === entryTypes.directory) {
+      mkdirSync(path, { recursive: true });
+      continue;
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    const descriptor = openSync(path, "wx", entry.mode);
+    try {
+      writeFileSync(descriptor, entry.content);
+      futimesSync(descriptor, entry.modifiedAt, entry.modifiedAt);
+    } finally {
+      closeSync(descriptor);
+    }
+  }
 }
 
 // Recursively walks an installed release and returns the normalized relative
