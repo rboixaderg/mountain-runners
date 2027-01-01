@@ -34,6 +34,7 @@ const socketGid = Number.parseInt(
   10,
 );
 const maxRequestBytes = 4 * 1024;
+const requestDeadlineMs = 30_000;
 
 async function prepareSocketPath() {
   try {
@@ -77,17 +78,12 @@ function isSocketLive(path) {
   });
 }
 
-async function serve() {
-  await prepareSocketPath();
-
+export function createReleaseServer() {
   const server = createServer((socket) => {
     let received = "";
     let handled = false;
-    socket.setTimeout(30_000, () => {
-      if (!handled) {
-        socket.destroy();
-      }
-    });
+    const deadline = setTimeout(() => socket.destroy(), requestDeadlineMs);
+    socket.once("close", () => clearTimeout(deadline));
     socket.on("data", (chunk) => {
       if (handled) {
         return;
@@ -95,7 +91,7 @@ async function serve() {
       received += chunk.toString("utf8");
       if (received.length > maxRequestBytes) {
         handled = true;
-        socket.setTimeout(0);
+        clearTimeout(deadline);
         socket.end('{"ok":false,"message":"Request too large."}\n');
         socket.destroy();
         return;
@@ -103,9 +99,8 @@ async function serve() {
       const newlineIndex = received.indexOf("\n");
       if (newlineIndex !== -1) {
         handled = true;
-        // The request is complete: keep the socket open while the operation
-        // runs (install can take longer than the idle timeout).
-        socket.setTimeout(0);
+        // The deadline applies to receiving the request, not the operation.
+        clearTimeout(deadline);
         const requestLine = received.slice(0, newlineIndex).trim();
         void handleRequest(requestLine).then((response) => {
           socket.end(`${JSON.stringify(response)}\n`);
@@ -114,9 +109,14 @@ async function serve() {
     });
     socket.on("error", () => {});
   });
-  // Bounded parallelism: a stalled client cannot starve legitimate requests.
+  // Bound the number of open sockets independently of the request deadline.
   server.maxConnections = 8;
+  return server;
+}
 
+async function serve() {
+  await prepareSocketPath();
+  const server = createReleaseServer();
   server.listen(socketPath, () => {
     // The socket is only group-readable/writable by the deploy identity; the
     // chown (root only) applies the group id resolved by the bootstrap.
@@ -134,6 +134,14 @@ async function handleRequest(requestLine) {
     request = JSON.parse(requestLine);
   } catch (error) {
     return { ok: false, message: `Invalid request JSON: ${error.message}` };
+  }
+
+  if (
+    request === null ||
+    typeof request !== "object" ||
+    Array.isArray(request)
+  ) {
+    return { ok: false, message: "The request must be a JSON object." };
   }
 
   const { command, args } = request;
@@ -190,7 +198,15 @@ async function runOperation(validated) {
   return performHealth();
 }
 
-serve().catch((error) => {
-  console.error(`Release daemon failed to start: ${error.message}`);
-  process.exitCode = 1;
-});
+export async function startDaemon() {
+  try {
+    await serve();
+  } catch (error) {
+    console.error(`Release daemon failed to start: ${error.message}`);
+    process.exitCode = 1;
+  }
+}
+
+if (import.meta.main) {
+  await startDaemon();
+}
