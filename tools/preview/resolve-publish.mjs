@@ -6,6 +6,7 @@
 // events; a label removed before authorization skips the build. Other denials fail.
 
 import { appendFileSync, readFileSync } from "node:fs";
+import { parsePreviewPullRequestNumber } from "../server/preview/config.mjs";
 import {
   assertActorWritePermission,
   MissingPreviewLabelError,
@@ -38,15 +39,6 @@ function requireEnvironment(name) {
   return value;
 }
 
-function requirePullNumber(value) {
-  if (!/^\d+$/u.test(value ?? "")) {
-    throw new Error(
-      `PREVIEW_PULL_NUMBER must be a decimal pull request number, got ${value}.`,
-    );
-  }
-  return Number(value);
-}
-
 async function main() {
   const repository = requireEnvironment("GITHUB_REPOSITORY");
   const apiUrl = process.env.GITHUB_API_URL;
@@ -61,9 +53,16 @@ async function main() {
     workflowActor: process.env.GITHUB_ACTOR,
   });
 
-  const pullNumber = isPullRequestEvent
-    ? event.pull_request.number
-    : requirePullNumber(process.env.PREVIEW_PULL_NUMBER);
+  const pullNumber = parsePreviewPullRequestNumber(
+    isPullRequestEvent
+      ? event?.pull_request?.number
+      : process.env.PREVIEW_PULL_NUMBER,
+  );
+  if (pullNumber === null) {
+    throw new Error(
+      "The preview pull request number must be a positive safe integer in canonical decimal form.",
+    );
+  }
   await assertActorWritePermission({ repository, apiUrl, token, actor });
   const pullRequest = await resolvePullRequestState({
     repository,

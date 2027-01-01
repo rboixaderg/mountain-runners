@@ -63,6 +63,10 @@ limita què es pot demanar per SSH, però **no lliga la clau a una sola PR**.
 
 ### Ordres de `mountain-preview`
 
+El workflow i les ordres que reben un número de PR exigeixen un enter decimal
+positiu sense zeros inicials, fins a `Number.MAX_SAFE_INTEGER` (9007199254740991).
+`inventory` omet els directoris que no tenen un número de PR vàlid.
+
 El nom de cada ordre descriu el seu efecte. Les de consulta són pures: no
 creen directoris, no prenen el bloqueig de capacitat i no esborren res.
 
@@ -249,7 +253,11 @@ executar la retirada pel canal administratiu aprovat; no editar releases a mà.
   s'ha donat accés al socket del procés de releases de producció. El procés
   `mountain-preview-site` rep pel seu socket peticions per registrar
   autoritzacions signades i activar, desactivar o sincronitzar orígens derivats
-  de números de PR. No accepta directives Caddy arbitràries; la clau SSH
+  de números de PR. Per activar un origen, comprova que ha rebut una autorització
+  signada vigent per a la mateixa PR i el mateix commit. Només desa aquest permís
+  en memòria i el consumeix en activar l'origen. Si el servei es reinicia abans
+  de l'activació, el workflow ha de tornar a registrar l'autorització.
+  No accepta directives Caddy arbitràries; la clau SSH
   per si sola no pot signar una autorització. Cap secret de
   previews es comparteix amb producció.
 - El bootstrap instal·la la comanda a `preview/commands/mountain-preview/` i crea el symlink

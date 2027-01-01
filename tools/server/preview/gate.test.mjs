@@ -26,6 +26,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { getStaticYAMLValue, parseYAML } from "yaml-eslint-parser";
@@ -37,7 +38,11 @@ import {
   writeCraftedArchive,
 } from "../release/adversarial-archive.mjs";
 import { previewNamespacePaths, previewOrigin } from "./config.mjs";
-import { signPreviewAuthorization } from "./authorization-proof.mjs";
+import {
+  previewAuthorizationMaxAgeMs,
+  signPreviewAuthorization,
+} from "./authorization-proof.mjs";
+import { renderPreviewSites } from "./processes/mountain-preview-site/caddy-fragment.mjs";
 import { withPreviewAuthorization } from "./test-authorization.mjs";
 
 const toolDirectory = dirname(fileURLToPath(import.meta.url));
@@ -89,8 +94,12 @@ function runGate(root, originalCommand, stdin) {
   });
 }
 
-function authorizeRelease(root, commit = previewCommit, actor = "maintainer") {
-  const issuedAt = Date.now();
+function authorizeRelease(
+  root,
+  commit = previewCommit,
+  actor = "maintainer",
+  issuedAt = Date.now(),
+) {
   const signature = signPreviewAuthorization(
     { pullRequestNumber: previewPullNumber, commit, actor, issuedAt },
     authorizationKeys.get(root),
@@ -518,6 +527,64 @@ test("authorization records PR, actor and expiry in the verified release", async
   });
 });
 
+async function installPreview(root) {
+  const archiveName = await receiveArtifact(root);
+  const install = runGate(
+    root,
+    `mountain-preview install ${previewPullNumber} ${archiveName} manifest.json`,
+  );
+  assert.equal(install.status, 0, gateOutput(install));
+}
+
+function assertSiteEnableRejected(root, message) {
+  const result = runGate(
+    root,
+    `mountain-preview site-enable ${previewPullNumber}`,
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, `Error: ${message}\n`);
+}
+
+test("site-enable rejects a registry whose commit differs from the signed authorization", async () => {
+  await withPreviewRoot(async (root) => {
+    await installPreview(root);
+    const authorized = authorizeRelease(root);
+    assert.equal(authorized.status, 0, gateOutput(authorized));
+
+    const { registryFile } = previewNamespacePaths(previewPullNumber);
+    const registry = JSON.parse(await readFile(registryFile, "utf8"));
+    registry.releases[0].commit = updatedPreviewCommit;
+    await writeFile(registryFile, JSON.stringify(registry));
+
+    assertSiteEnableRejected(
+      root,
+      "No verified release belongs to this preview origin.",
+    );
+  });
+});
+
+test("site-enable rejects an authorization that expired after it was recorded", async () => {
+  await withPreviewRoot(async (root) => {
+    await installPreview(root);
+    // Leave enough time to record the authorization before it expires.
+    const issuedAt = Date.now() - previewAuthorizationMaxAgeMs + 5_000;
+    const authorized = authorizeRelease(
+      root,
+      previewCommit,
+      "maintainer",
+      issuedAt,
+    );
+    assert.equal(authorized.status, 0, gateOutput(authorized));
+    await sleep(issuedAt + previewAuthorizationMaxAgeMs + 50 - Date.now());
+
+    assertSiteEnableRejected(
+      root,
+      "A fresh signed authorization is required to enable this preview.",
+    );
+  });
+});
+
 test("a deploy key cannot activate an installed release without signed authorization", async () => {
   await withPreviewRoot(async (root) => {
     const archiveName = await receiveArtifact(root);
@@ -822,9 +889,35 @@ test("the bootstrap install layout resolves the preview command and process impo
           await readFile(join(root, "namespaces/pr-99/releases.json"), "utf8"),
         );
         assert.equal(registry.releases[0].authorizedBy, "maintainer");
+
+        // The origin is already configured, so enabling it needs no Caddy process.
+        const fragment = join(root, "Caddyfile.previews");
+        const contents = `${renderPreviewSites([99])}\n`;
+        await writeFile(fragment, contents);
+        const enable = () =>
+          runInstalledGate(
+            installedGate,
+            root,
+            "mountain-preview site-enable 99",
+            undefined,
+            env,
+          );
+        const enabled = enable();
+        assert.equal(enabled.status, 0, gateOutput(enabled));
+        assert.equal(enabled.stdout, "enable preview site 99.\n");
+        assert.equal(enabled.stderr, "");
+        const repeated = enable();
+        assert.equal(repeated.status, 1);
+        assert.equal(repeated.stdout, "");
+        assert.equal(
+          repeated.stderr,
+          "Error: A fresh signed authorization is required to enable this preview.\n",
+        );
+        assert.equal(await readFile(fragment, "utf8"), contents);
       },
       undefined,
       installedProcess,
+      root,
     );
     const service = await readFile(
       join(toolDirectory, "../systemd/mountain-preview-site.service"),
@@ -969,6 +1062,23 @@ test("rejects a production manifest inside a preview namespace", async () => {
       ),
       false,
     );
+  });
+});
+
+test("rejects non-canonical pull request numbers before looking up a preview", async () => {
+  await withPreviewRoot(async (root) => {
+    for (const number of ["0", "099"]) {
+      const result = runGate(root, `mountain-preview list ${number}`);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.equal(
+        result.stderr,
+        `Error: The pull request number must be decimal digits for a positive safe integer without leading zeros, got ${JSON.stringify(number)}.\n`,
+      );
+    }
+    const inventory = runGate(root, "mountain-preview inventory");
+    assert.equal(inventory.status, 0, gateOutput(inventory));
+    assert.deepEqual(JSON.parse(inventory.stdout), []);
   });
 });
 
