@@ -38,10 +38,10 @@ flowchart TD
 | `/ca/esdeveniments/ultra-pirineu/` | 1280x720 | Sense estat per a una edició sense data | Missatge «Data per anunciar» |
 | `/ca/esdeveniments/ultra-pirineu/` | 320x720 | Sense estat per a una edició sense data | Missatge «Data per anunciar» sense overflow |
 
-In a real pull request, replace the table with the observed screenshots at both
-viewports, add the routes and locales affected by the representative matrix in
-the quality gate, and record the rest of the applicable evidence. Do not present
-the diagram as proof that the page renders or passes its checks.
+For this visual change, show screenshots of the observed result at both
+viewports. Follow the quality gate for applicable routes and locales. If only
+the wording changed, a rendered excerpt can establish the result. The diagram
+explains the new branch; it does not prove that the page renders or passes checks.
 
 ## Simple bug fix: same input, different output
 
