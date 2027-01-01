@@ -8,7 +8,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { previewNamespacePaths, previewOrigin } from "../../config.mjs";
-import { verifyPreviewAuthorization } from "../../authorization-proof.mjs";
+import {
+  previewAuthorizationMaxAgeMs,
+  verifyPreviewAuthorization,
+} from "../../authorization-proof.mjs";
 import { parsePreviewSites } from "./caddy-fragment.mjs";
 import { updatePreviewSite } from "./caddy.mjs";
 
@@ -26,16 +29,28 @@ const options = process.env.MOUNTAIN_PREVIEW_CADDY_DIRECTORY
   ? { directory: process.env.MOUNTAIN_PREVIEW_CADDY_DIRECTORY }
   : {};
 
-async function eligible(pullNumber) {
+// Grants live in the privileged process, not in the preview-writable registry.
+const siteAuthorizations = new Map();
+
+function expireSiteAuthorizations(now) {
+  for (const [number, authorization] of siteAuthorizations) {
+    if (now > authorization.issuedAt + previewAuthorizationMaxAgeMs) {
+      siteAuthorizations.delete(number);
+    }
+  }
+}
+
+async function eligible(pullNumber, authorization) {
   const paths = previewNamespacePaths(pullNumber);
   const registry = JSON.parse(await readFile(paths.registryFile, "utf8"));
   if (
     !registry.releases?.some(
       (release) =>
+        release.commit === authorization.commit &&
         ["eligible", "active"].includes(release.status) &&
         release.origin === previewOrigin(pullNumber) &&
         release.pullRequestNumber === pullNumber &&
-        release.authorizedBy &&
+        release.authorizedBy === authorization.actor &&
         Date.parse(release.expiresAt) > Date.now(),
     )
   ) {
@@ -79,6 +94,8 @@ async function update(request) {
         },
       },
     );
+    expireSiteAuthorizations(Date.now());
+    siteAuthorizations.set(pullRequestNumber, { commit, actor, issuedAt });
     return stdout.trim();
   }
   if (request.command === "reconcile") {
@@ -88,6 +105,7 @@ async function update(request) {
         await readlink(previewNamespacePaths(number).currentLink);
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
+        siteAuthorizations.delete(number);
         await updatePreviewSite(number, false, options);
       }
     }
@@ -103,8 +121,21 @@ async function update(request) {
       "Only enable/disable with a numeric PR or reconcile are allowed.",
     );
   }
-  if (request.command === "enable") await eligible(number);
-  await updatePreviewSite(number, request.command === "enable", options);
+  const enable = request.command === "enable";
+  if (enable) {
+    expireSiteAuthorizations(Date.now());
+    const authorization = siteAuthorizations.get(number);
+    if (!authorization) {
+      throw new Error(
+        "A fresh signed authorization is required to enable this preview.",
+      );
+    }
+    await eligible(number, authorization);
+  } else {
+    siteAuthorizations.delete(number);
+  }
+  await updatePreviewSite(number, enable, options);
+  if (enable) siteAuthorizations.delete(number);
   return `${request.command} preview site ${number}.`;
 }
 

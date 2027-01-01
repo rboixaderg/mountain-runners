@@ -168,6 +168,7 @@ test("the socket accepts site-reconcile and rejects the retired sync request", a
           ...process.env,
           MOUNTAIN_PREVIEW_SITE_SOCKET: socketPath,
           MOUNTAIN_PREVIEW_CADDY_DIRECTORY: directory,
+          MOUNTAIN_PREVIEW_ROOT: directory,
         },
         stdio: "ignore",
       },
@@ -198,6 +199,30 @@ test("the socket accepts site-reconcile and rejects the retired sync request", a
       );
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /Reconciled preview Caddy sites/);
+      const fragment = join(directory, "Caddyfile.previews");
+      const previous = await readFile(fragment, "utf8");
+      const enable = spawnSync(
+        process.execPath,
+        [
+          join(toolDirectory, "commands/mountain-preview/cli.mjs"),
+          "site-enable",
+          "77",
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            MOUNTAIN_PREVIEW_SITE_SOCKET: socketPath,
+          },
+        },
+      );
+      assert.equal(enable.status, 1);
+      assert.equal(enable.stdout, "");
+      assert.equal(
+        enable.stderr,
+        "Error: A fresh signed authorization is required to enable this preview.\n",
+      );
+      assert.equal(await readFile(fragment, "utf8"), previous);
       const legacyResponse = await new Promise((resolve, reject) => {
         let response = "";
         const socket = connect(socketPath, () =>

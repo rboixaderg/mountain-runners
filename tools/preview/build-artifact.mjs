@@ -19,6 +19,10 @@ import { resolve } from "node:path";
 import { requireArtifactMode } from "../../apps/web/build-mode.mjs";
 import { fileURLToPath } from "node:url";
 import {
+  parsePreviewPullRequestNumber,
+  previewOrigin,
+} from "../server/preview/config.mjs";
+import {
   checkedOutCommit,
   collectManifestFiles,
   manifestLimits,
@@ -34,24 +38,23 @@ const rootDirectory = fileURLToPath(new URL("../..", import.meta.url));
 const distDirectory = resolve(rootDirectory, "apps/web/dist");
 const previewArtifactDirectory = resolve(rootDirectory, "artifacts/preview");
 
-const pullRequestNumber = requireEnvironment(
-  "PR_NUMBER",
-  "build the preview artifact.",
+const pullRequestNumber = parsePreviewPullRequestNumber(
+  requireEnvironment("PR_NUMBER", "build the preview artifact."),
 );
-if (!/^\d+$/u.test(pullRequestNumber)) {
+if (pullRequestNumber === null) {
   throw new Error(
-    `PR_NUMBER must be a decimal pull request number, got ${pullRequestNumber}.`,
+    "PR_NUMBER must be a positive safe integer in canonical decimal form.",
   );
 }
-const previewOrigin = `https://pr-${pullRequestNumber}.preview.mountainrunners.cat`;
+const expectedOrigin = previewOrigin(pullRequestNumber);
 
 const publicSiteOrigin = requireEnvironment(
   "PUBLIC_SITE_ORIGIN",
   "build the preview artifact.",
 );
-if (publicSiteOrigin !== previewOrigin) {
+if (publicSiteOrigin !== expectedOrigin) {
   throw new Error(
-    `PUBLIC_SITE_ORIGIN must be the preview origin ${previewOrigin}, got ${publicSiteOrigin}.`,
+    `PUBLIC_SITE_ORIGIN must be the preview origin ${expectedOrigin}, got ${publicSiteOrigin}.`,
   );
 }
 const buildToday = requireEditorialDate("build the preview artifact.");
@@ -67,7 +70,7 @@ const { files, expandedBytes } = await collectManifestFiles(distDirectory);
 const manifest = {
   schemaVersion: manifestSchemaVersion,
   commit,
-  pullRequestNumber: Number(pullRequestNumber),
+  pullRequestNumber,
   origin: publicSiteOrigin,
   buildToday,
   workflow,

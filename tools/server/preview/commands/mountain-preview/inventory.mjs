@@ -1,6 +1,10 @@
 import { readFile, readdir, readlink, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { previewNamespacePaths, previewRoot } from "../../config.mjs";
+import {
+  parsePreviewPullRequestNumber,
+  previewNamespacePaths,
+  previewRoot,
+} from "../../config.mjs";
 
 export async function previewInventory() {
   const directory = join(previewRoot(), "namespaces");
@@ -13,8 +17,9 @@ export async function previewInventory() {
   }
   const inventory = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || !/^pr-[1-9]\d*$/u.test(entry.name)) continue;
-    const pullNumber = Number(entry.name.slice(3));
+    if (!entry.isDirectory() || !entry.name.startsWith("pr-")) continue;
+    const pullNumber = parsePreviewPullRequestNumber(entry.name.slice(3));
+    if (pullNumber === null) continue;
     const paths = previewNamespacePaths(pullNumber);
     let target;
     try {

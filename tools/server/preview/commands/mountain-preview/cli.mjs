@@ -48,7 +48,7 @@ import {
 import { commitPattern, incomingPath } from "../../../release/validate.mjs";
 import {
   assertPreviewManifestConsistency,
-  prNumberPattern,
+  parsePreviewPullRequestNumber,
   previewNamespacePaths,
 } from "../../config.mjs";
 import { cleanRetiredPreviews, retirePreview } from "./retire.mjs";
@@ -79,9 +79,9 @@ function tokenize(originalCommand) {
 }
 
 function requirePullRequestNumber(argument) {
-  if (argument === undefined || !prNumberPattern.test(argument)) {
+  if (parsePreviewPullRequestNumber(argument) === null) {
     throw new Error(
-      `The pull request number must be decimal digits, got ${JSON.stringify(argument)}.`,
+      `The pull request number must be decimal digits for a positive safe integer without leading zeros, got ${JSON.stringify(argument)}.`,
     );
   }
   return argument;

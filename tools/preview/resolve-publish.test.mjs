@@ -107,6 +107,27 @@ test("a pull request event with write access resolves the head from the API", as
   }
 });
 
+test("admission rejects unsupported pull request numbers before the API", async () => {
+  for (const input of [
+    { eventName: "workflow_dispatch", pullNumberInput: "077" },
+    {
+      event: {
+        ...labelEvent,
+        pull_request: { ...labelEvent.pull_request, number: 0 },
+      },
+    },
+  ]) {
+    const result = await runAuthorize(input);
+    assert.equal(result.status, 1);
+    assert.equal(
+      result.stderr,
+      "Error: The preview pull request number must be a positive safe integer in canonical decimal form.\n",
+    );
+    assert.deepEqual(result.requestedUrls, []);
+    assert.equal(result.output, "");
+  }
+});
+
 test("a sender without write access fails before the build", async () => {
   for (const action of ["labeled", "synchronize"]) {
     const result = await runAuthorize({
