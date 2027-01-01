@@ -4,14 +4,14 @@
     "typescript-advanced-types": {
       "source": "https://github.com/wshobson/agents",
       "repositoryId": 1025856648,
-      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
       "sourceSkillPath": "plugins/javascript-typescript/skills/typescript-advanced-types",
       "license": "MIT",
       "sourceLicensePath": "LICENSE",
       "licenseSha256": "f89abb55d9f073f38f1703e4518f0613c788c6174be7f13b8dfe48a1c076c746",
       "files": {
-        "references/details.md": "28158bc951a2e6979facbb0f8f118c0456c6c68acbba11a13cc1337bd8b44bcd",
-        "SKILL.md": "f3d0a4460a6298b2f61138c5eb4e01bfa90c625ce61ab35a4b69cff998dcff6e"
+        "references/details.md": "6c334a037e38d15450cf3a28e52b121aba10f72b94a6384784a677aeca1eab39",
+        "SKILL.md": "6f9153cc660151552cde8523cd755b9162e301d0cc8c00f45f35582a2dbb7c2e"
       }
     },
     "vitest": {
