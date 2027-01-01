@@ -77,7 +77,8 @@
   "pnpm": {
     "overrides": {
       "@emnapi/core": "1.11.3",
-      "@emnapi/runtime": "1.11.3"
+      "@emnapi/runtime": "1.11.3",
+      "minimatch@>=11.0.0 <11.0.25": "11.0.33"
     },
     "peerDependencyRules": {
       "allowedVersions": {
