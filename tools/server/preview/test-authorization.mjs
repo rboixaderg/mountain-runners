@@ -13,6 +13,7 @@ export async function withPreviewAuthorization(
     import.meta.dirname,
     "processes/mountain-preview-site/main.mjs",
   ),
+  caddyDirectory,
 ) {
   const socketPath = join(root, "site.sock");
   const publicKeyPath = join(root, "auth.pub");
@@ -25,6 +26,7 @@ export async function withPreviewAuthorization(
     MOUNTAIN_PREVIEW_ROOT: root,
     MOUNTAIN_PREVIEW_SITE_SOCKET: socketPath,
     MOUNTAIN_PREVIEW_AUTH_PUBLIC_KEY: publicKeyPath,
+    ...(caddyDirectory && { MOUNTAIN_PREVIEW_CADDY_DIRECTORY: caddyDirectory }),
   };
   const previewProcess = spawn(process.execPath, [previewProcessPath], {
     env,

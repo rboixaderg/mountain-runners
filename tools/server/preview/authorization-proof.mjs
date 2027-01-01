@@ -1,5 +1,7 @@
 import { sign, verify } from "node:crypto";
 
+export const previewAuthorizationMaxAgeMs = 120_000;
+
 function message({ pullRequestNumber, commit, actor, issuedAt }) {
   return Buffer.from(
     JSON.stringify([pullRequestNumber, commit, actor, issuedAt]),
@@ -23,7 +25,7 @@ export function verifyPreviewAuthorization(
     !/^[A-Za-z0-9-]{1,39}$/u.test(authorization.actor) ||
     !Number.isSafeInteger(authorization.issuedAt) ||
     authorization.issuedAt > now ||
-    now - authorization.issuedAt > 120_000 ||
+    now - authorization.issuedAt > previewAuthorizationMaxAgeMs ||
     typeof signature !== "string" ||
     !/^[A-Za-z0-9+/]+={0,2}$/u.test(signature)
   ) {

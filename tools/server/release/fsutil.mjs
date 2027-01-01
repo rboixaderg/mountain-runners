@@ -11,11 +11,12 @@ import {
 // Reads an upload with a hard bound and a regular-file check on the SAME open
 // descriptor: a FIFO or device placed in incoming/ cannot block or exhaust the
 // daemon (O_NONBLOCK keeps the open from hanging), and the file cannot be
-// swapped between the check and the read.
+// swapped between the check and the read. O_NOFOLLOW rejects an upload that
+// is itself a symbolic link before reading anything.
 export function readFileBounded(path, maxBytes) {
   const descriptor = openSync(
     path,
-    fsConstants.O_RDONLY | fsConstants.O_NONBLOCK,
+    fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW,
   );
   try {
     const stats = fstatSync(descriptor);

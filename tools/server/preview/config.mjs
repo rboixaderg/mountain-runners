@@ -37,7 +37,13 @@ export function assertPreviewManifestConsistency(manifest, pullRequestNumber) {
 
 import { join } from "node:path";
 
-export const prNumberPattern = /^\d+$/u;
+export function parsePreviewPullRequestNumber(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  if (typeof value === "string" && String(number) !== value) return null;
+  return number;
+}
 
 export function previewRoot() {
   return (

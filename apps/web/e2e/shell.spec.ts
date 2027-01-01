@@ -6,6 +6,10 @@ import {
   publicSiteOrigin,
 } from "../src/test/support/published-site";
 import * as messages from "../src/paraglide/messages.js";
+import {
+  getLocalizedAlternatives,
+  getVariantPath,
+} from "../src/lib/content/routes";
 import { locales } from "../i18n.config.mjs";
 import type { Locale } from "../src/lib/content/primitives";
 import { openGraphLocales } from "../src/lib/content/seo";
@@ -415,7 +419,7 @@ test("keeps the calendar popover state and mobile bounds synchronized", async ({
 
   const calendar = page.getByRole("region", { name: "Calendari mensual" });
   const dayButton = calendar.getByRole("button", {
-    name: "16: Llobregat x la Diabetis",
+    name: "13: Baixada de Torxes",
   });
   const popoverId = await dayButton.getAttribute("aria-controls");
   expect(popoverId).not.toBeNull();
@@ -426,7 +430,7 @@ test("keeps the calendar popover state and mobile bounds synchronized", async ({
   });
   const outsideLink = page
     .getByRole("region", { name: "Pròximes edicions" })
-    .getByRole("link", { name: /Cros de Queralt/u })
+    .getByRole("link", { name: /Quina Berguedana/u })
     .first();
 
   if (!testInfo.project.name.endsWith("-mobile")) {
@@ -505,36 +509,36 @@ test("moves the events calendar between available months", async ({
   const previousMonth = calendar.getByRole("button", { name: "Mes anterior" });
   const nextMonth = calendar.getByRole("button", { name: "Mes següent" });
 
-  const augustEvent = calendar.getByRole("button", {
-    name: "16: Escalada de Vilada a Castell de l'Areny",
-  });
   const octoberEvent = calendar.getByRole("button", {
     name: "2: Ultra Pirineu",
     exact: true,
   });
+  const decemberEvent = calendar.getByRole("button", {
+    name: "13: Baixada de Torxes",
+  });
 
+  await expect(monthTable).toHaveAccessibleName("desembre del 2026");
+  await previousMonth.click();
+  await expect(monthTable).toHaveAccessibleName("novembre del 2026");
+  await previousMonth.click();
   await expect(monthTable).toHaveAccessibleName("octubre del 2026");
+  await expect(octoberEvent).toBeVisible();
+  await expect(decemberEvent).toHaveCount(0);
   await previousMonth.click();
-  await previousMonth.click();
-  await expect(monthTable).toHaveAccessibleName("agost del 2026");
-  await expect(augustEvent).toBeVisible();
-  await expect(octoberEvent).toHaveCount(0);
-  await previousMonth.click();
-  await expect(monthTable).toHaveAccessibleName("juliol del 2026");
-  await expect(augustEvent).toHaveCount(0);
-  await nextMonth.click();
-  await expect(monthTable).toHaveAccessibleName("agost del 2026");
-  await expect(augustEvent).toBeVisible();
-  await nextMonth.click();
   await expect(monthTable).toHaveAccessibleName("setembre del 2026");
+  await expect(octoberEvent).toHaveCount(0);
   await expect(calendar.getByRole("button", { expanded: false })).toHaveCount(
     0,
   );
-
   await nextMonth.click();
   await expect(monthTable).toHaveAccessibleName("octubre del 2026");
   await expect(octoberEvent).toBeVisible();
-  await expect(augustEvent).toHaveCount(0);
+  await nextMonth.click();
+  await expect(monthTable).toHaveAccessibleName("novembre del 2026");
+  await nextMonth.click();
+  await expect(monthTable).toHaveAccessibleName("desembre del 2026");
+  await expect(decemberEvent).toBeVisible();
+  await expect(octoberEvent).toHaveCount(0);
 
   // Tab reaches the visible month, not event controls in earlier hidden months.
   await nextMonth.focus();
@@ -544,7 +548,7 @@ test("moves the events calendar between available months", async ({
   } else {
     await page.keyboard.press("Tab");
   }
-  await expect(octoberEvent).toBeFocused();
+  await expect(decemberEvent).toBeFocused();
 });
 
 test("stops the events calendar at the bounds of its navigable range", async ({
@@ -571,7 +575,7 @@ test("stops the events calendar at the bounds of its navigable range", async ({
     await previousMonth.click();
   }
 
-  await expect(monthTable).toHaveAccessibleName("octubre del 2025");
+  await expect(monthTable).toHaveAccessibleName("desembre del 2025");
   await expect(previousMonth).toBeDisabled();
   await expect(nextMonth).toBeEnabled();
 });
@@ -595,11 +599,11 @@ test("loads calendar navigation with the preview script policy", async ({
 
   const calendar = page.getByRole("region", { name: "Calendari mensual" });
   const monthTable = calendar.getByRole("table");
-  await expect(monthTable).toHaveAccessibleName("octubre del 2026");
+  await expect(monthTable).toHaveAccessibleName("desembre del 2026");
 
   await calendar.getByRole("button", { name: "Mes següent" }).click();
 
-  await expect(monthTable).toHaveAccessibleName("novembre del 2026");
+  await expect(monthTable).toHaveAccessibleName("gener del 2027");
 });
 
 test("closes an open calendar popover when the month changes", async ({
@@ -612,7 +616,7 @@ test("closes an open calendar popover when the month changes", async ({
   await calendar.getByRole("button", { name: "Mes anterior" }).click();
   await calendar.getByRole("button", { name: "Mes anterior" }).click();
   const dayButton = calendar.getByRole("button", {
-    name: "16: Escalada de Vilada a Castell de l'Areny",
+    name: "16: Llobregat x la Diabetis",
   });
   const popoverId = await dayButton.getAttribute("aria-controls");
   const popover = page.locator(`#${popoverId}`);
@@ -622,37 +626,37 @@ test("closes an open calendar popover when the month changes", async ({
   await expect(popover).toBeVisible();
 
   await calendar.getByRole("button", { name: "Mes següent" }).click();
-  await expect(monthTable).toHaveAccessibleName("setembre del 2026");
+  await expect(monthTable).toHaveAccessibleName("novembre del 2026");
   await expect(dayButton).toHaveCount(0);
   await expect(
     calendar.getByRole("button", {
-      name: "16: Escalada de Vilada a Castell de l'Areny",
+      name: "16: Llobregat x la Diabetis",
       includeHidden: true,
     }),
   ).toHaveAttribute("aria-expanded", "false");
 
   await calendar.getByRole("button", { name: "Mes següent" }).click();
-  await expect(monthTable).toHaveAccessibleName("octubre del 2026");
-  const octoberDayButton = calendar.getByRole("button", {
-    name: "2: Ultra Pirineu",
-    exact: true,
+  await expect(monthTable).toHaveAccessibleName("desembre del 2026");
+  const decemberDayButton = calendar.getByRole("button", {
+    name: "13: Baixada de Torxes",
   });
-  const octoberPopoverId = await octoberDayButton.getAttribute("aria-controls");
-  const octoberPopover = page.locator(`#${octoberPopoverId}`);
+  const decemberPopoverId =
+    await decemberDayButton.getAttribute("aria-controls");
+  const decemberPopover = page.locator(`#${decemberPopoverId}`);
 
-  await octoberDayButton.click();
-  await expect(octoberDayButton).toHaveAttribute("aria-expanded", "true");
-  await expect(octoberPopover).toBeVisible();
+  await decemberDayButton.click();
+  await expect(decemberDayButton).toHaveAttribute("aria-expanded", "true");
+  await expect(decemberPopover).toBeVisible();
   await expect(
-    octoberPopover.getByRole("heading", { name: "Ultra Pirineu" }),
+    decemberPopover.getByRole("heading", { name: "Baixada de Torxes" }),
   ).toBeVisible();
   await expect(
-    octoberPopover.getByRole("link", { name: "Més informació" }),
-  ).toHaveAttribute("href", "/ca/esdeveniments/ultra-pirineu/");
+    decemberPopover.getByRole("link", { name: "Més informació" }),
+  ).toHaveAttribute("href", "/ca/esdeveniments/baixada-de-torxes/");
 
   await calendar.getByRole("button", { name: "Mes anterior" }).click();
   await calendar.getByRole("button", { name: "Mes anterior" }).click();
-  await expect(monthTable).toHaveAccessibleName("agost del 2026");
+  await expect(monthTable).toHaveAccessibleName("octubre del 2026");
   await expect(dayButton).toHaveAttribute("aria-expanded", "false");
   await expect(popover).toBeHidden();
 });
@@ -1429,16 +1433,29 @@ test("emits canonical and social metadata for published pages", async ({
     }
 
     // The alternate set must contain this route's own locale, pointing at
-    // the canonical URL, so search engines can pair the translations.
+    // the canonical URL, so search engines can pair the translations. A
+    // content route follows the locales its entry declares, while the static
+    // templates always exist in every locale.
     const ownLocale = route.split("/")[1]!;
     await expect(
       page.locator(`link[rel="alternate"][hreflang="${ownLocale}"]`),
       `${route} hreflang`,
     ).toHaveAttribute("href", `${publicSiteOrigin()}${route}`);
+    const contentAlternates = (() => {
+      const variant = site.catalog.variants.find(
+        (candidate) => getVariantPath(candidate) === route,
+      );
+      if (!variant) return locales.length;
+      return getLocalizedAlternatives(
+        site.catalog,
+        variant,
+        new URL(publicSiteOrigin()),
+      ).length;
+    })();
     await expect(
       page.locator('link[rel="alternate"]'),
       `${route} alternates`,
-    ).toHaveCount(locales.length + 1);
+    ).toHaveCount(contentAlternates + 1);
   }
 
   // Every locale declares its own Open Graph locale, which is what social

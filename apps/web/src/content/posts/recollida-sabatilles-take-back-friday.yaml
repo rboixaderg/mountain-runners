@@ -1,31 +1,43 @@
 id: recollida-sabatilles-take-back-friday
 type: news
-published: false
+published: true
+publishedAt: 2026-12-08T22:13:10+01:00
 slug:
   ca: recollida-sabatilles-take-back-friday
 title:
-  ca: El club ha recollit sabatilles usades per al Take Back Friday de NNormal
+  ca: El club recull 112 parells de sabatilles per al Take Back Friday de NNormal
 summary:
-  ca: El club ha recollit sabatilles de córrer d'asfalt i de muntanya, de qualsevol marca, al local social durant la campanya Take Back Friday de NNormal, que ha acabat el 29 de novembre.
+  ca: La campanya de recollida de sabatilles de córrer usades ha acabat amb 112 parells, que es repararan, es reutilitzaran o es reciclaran. Hi han col·laborat l'Escola Fedac Xarxa, l'Institut Guillem de Berguedà, Berga Resort i AUSA.
 lead:
-  ca: Mountain Runners del Berguedà ha recollit sabatilles de córrer usades durant el Take Back Friday de NNormal, la campanya que dona una segona vida a aquest material. Les sabatilles s'han portat al local social del club, a la plaça de Sant Joan, 15, baixos, de Berga, fins al 29 de novembre.
+  ca: Mountain Runners del Berguedà ha recollit 112 parells de sabatilles de córrer usades durant el Take Back Friday de NNormal. La recollida es va fer al local social del club, a la plaça de Sant Joan, 15, baixos, de Berga, del 16 d'octubre al 29 de novembre. Les sabatilles es repararan, es reutilitzaran o es reciclaran, i així no acabaran a l'abocador.
 sections:
+  - heading:
+      ca: Un èxit col·lectiu
+    body:
+      ca: |
+        Estem molt contents del resultat. Volem fer un agraïment especial a les entitats i empreses que han col·laborat en aquesta iniciativa:
+
+        - Escola Fedac Xarxa
+        - Institut Guillem de Berguedà
+        - Berga Resort
+        - AUSA
+
+        I, per descomptat, a totes les persones que heu portat les vostres sabatilles i heu fet possible aquest resultat. Moltes gràcies per la implicació i per la bona acollida que ha tingut la campanya.
+  - heading:
+      ca: Què s'hi podia portar
+    body:
+      ca: Sabatilles de córrer d'asfalt i de muntanya, de qualsevol marca. El club les va recollir al local social de dilluns a divendres, de 18 h a 20 h.
+  - heading:
+      ca: També a les aules
+    body:
+      ca: L'Institut Guillem de Berguedà va incloure la recollida de calçat esportiu, en col·laboració amb el club, entre les activitats que va organitzar del 23 al 27 de novembre per a la Setmana Europea de la Prevenció de Residus.
   - heading:
       ca: Què és el Take Back Friday
     body:
-      ca: És una iniciativa de NNormal que recull sabatilles de córrer usades i els busca un segon ús. El club ja hi havia col·laborat en ocasions anteriors.
-  - heading:
-      ca: Què s'hi ha portat
-    body:
-      ca: Sabatilles de córrer d'asfalt i de muntanya, de qualsevol marca.
-  - heading:
-      ca: On s'han portat
-    body:
-      ca: Al local social del club, a la plaça de Sant Joan, 15, baixos, de Berga, el mateix espai que el club va estrenar el 26 de setembre.
-  - heading:
-      ca: Per què
-    body:
-      ca: La campanya redueix residus i dóna una segona vida a les sabatilles usades.
+      ca: |
+        És una campanya de NNormal que proposa, durant les setmanes del Black Friday, retornar les sabatilles que ja no es fan servir en lloc de comprar-ne de noves. La marca fa servir el seu programa Take Back per reparar, reutilitzar o reciclar el calçat gastat. Com explica Kilian Jornet, cofundador de NNormal, el reciclatge només funciona a gran escala: com més sabatilles es recullen, més barat i millor és el procés. Per això la marca va demanar la col·laboració de clubs i comunitats locals.
+
+        Segons NNormal, en aquesta edició hi han participat 33 clubs de córrer, botigues, sabaters i comunitats, i entre tots s'han recollit 1.900 parells. El club ja hi havia col·laborat en ocasions anteriors.
 author:
   type: organization
   name: Mountain Runners
@@ -38,3 +50,16 @@ cover:
     ca: Cartell de la campanya Take Back Friday de NNormal per a la recollida de sabatilles de córrer usades.
   attribution:
     ca: Mountain Runners
+sources:
+  - name:
+      ca: NNormal, balanç del Take Back Friday (LinkedIn)
+    url: https://www.linkedin.com/posts/nnormal_nnormal-yourpathnotrace-activity-7534638740758003712-w9gi
+  - name:
+      ca: Kilian Jornet, «A year at NNormal»
+    url: https://kilianjornet.substack.com/p/a-year-at-nnormal
+  - name:
+      ca: Setmana Europea de la Prevenció de Residus, activitat de l'Institut Guillem de Berguedà
+    url: https://ewwr.eu/actions/2026/prevencio-de-residus-suficiencia-material/
+  - name:
+      ca: Programa Take Back de NNormal
+    url: https://www.nnormal.com/ca_ES/content/take-back-program

@@ -111,7 +111,8 @@ async function main() {
   }
 
   if (command === "daemon") {
-    await import("./daemon.mjs");
+    const { startDaemon } = await import("./daemon.mjs");
+    await startDaemon();
     return;
   }
 

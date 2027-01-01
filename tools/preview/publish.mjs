@@ -26,6 +26,7 @@ import {
   resolvePullRequestState,
 } from "./publish-operations.mjs";
 import { createSshTransport } from "../deploy/ssh.mjs";
+import { parsePreviewPullRequestNumber } from "../server/preview/config.mjs";
 
 function requireEnvironment(name) {
   const value = process.env[name];
@@ -68,7 +69,14 @@ async function main() {
   const repository = requireEnvironment("GITHUB_REPOSITORY");
   const apiUrl = process.env.GITHUB_API_URL;
   const token = process.env.GITHUB_TOKEN;
-  const pullNumber = Number(requireEnvironment("PREVIEW_PULL_NUMBER"));
+  const pullNumber = parsePreviewPullRequestNumber(
+    requireEnvironment("PREVIEW_PULL_NUMBER"),
+  );
+  if (pullNumber === null) {
+    throw new Error(
+      "PREVIEW_PULL_NUMBER must be a positive safe integer in canonical decimal form.",
+    );
+  }
   const request = publishRequestOf({
     eventName: process.env.GITHUB_EVENT_NAME,
     event: readEvent(),
