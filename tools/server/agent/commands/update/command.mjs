@@ -21,12 +21,11 @@ import {
   renameSync,
   rmSync,
   statfsSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 
@@ -199,7 +198,49 @@ function parseArguments(argv) {
   };
 }
 
-/** The checkout is a root-owned directory outside what the agent writes. */
+/**
+ * Refuse unless only root can write the checkout, its Git directory and every
+ * directory above it. A write granted by an ACL is also visible here: Linux
+ * shows the ACL mask in the group bits of the mode.
+ */
+function assertOnlyRootWrites(repository, statFile) {
+  const problems = [];
+  function check(path, { isLink = false, allowSticky = false } = {}) {
+    const { uid, mode } = statFile(path);
+    if (uid !== 0) {
+      problems.push(`${path} is not owned by root (uid 0)`);
+    } else if (
+      !isLink &&
+      (mode & 0o022) !== 0 &&
+      // In a sticky directory nobody else can replace what root owns.
+      !(allowSticky && (mode & 0o1000) !== 0)
+    ) {
+      problems.push(`${path} is writable by its group or by others`);
+    }
+  }
+
+  let parent = repository;
+  while (parent !== dirname(parent)) {
+    parent = dirname(parent);
+    check(parent, { allowSticky: true });
+  }
+  check(repository);
+  for (const entry of readdirSync(repository, {
+    recursive: true,
+    withFileTypes: true,
+  })) {
+    check(join(entry.parentPath, entry.name), {
+      isLink: entry.isSymbolicLink(),
+    });
+  }
+  if (problems.length > 0) {
+    refuse(
+      `Refusing ${repository}: another user could rewrite the code that root runs:\n  ${problems.slice(0, 20).join("\n  ")}`,
+    );
+  }
+}
+
+/** The checkout is a directory that only root writes, outside the data root. */
 function checkedRepository(options, { getuid, statFile }) {
   if (getuid() !== 0) {
     refuse("The update installs root-owned code: run it as root (uid 0).");
@@ -211,11 +252,13 @@ function checkedRepository(options, { getuid, statFile }) {
       `Refusing ${repository}: it is inside the data root ${dataRoot}, which the agent writes.`,
     );
   }
-  if (statFile(repository).uid !== 0) {
+  const gitDirectory = join(repository, ".git");
+  if (!lstatSync(gitDirectory, { throwIfNoEntry: false })?.isDirectory()) {
     refuse(
-      `Refusing ${repository}: the checkout is not owned by root (uid 0), so the agent could rewrite it.`,
+      `Refusing ${repository}: ${gitDirectory} is not a directory, so its permissions cannot be checked with the checkout.`,
     );
   }
+  assertOnlyRootWrites(repository, statFile);
   return repository;
 }
 
@@ -630,7 +673,7 @@ export function runUpdateCommand({
   statfs = statfsSync,
   now = () => new Date(),
   getuid = () => process.getuid(),
-  statFile = statSync,
+  statFile = lstatSync,
   write = (text) => process.stdout.write(text),
   warn = (message) => process.stderr.write(`${message}\n`),
 }) {
