@@ -836,3 +836,278 @@ test("refuses a WebP whose VP8 frame is not a key frame", () => {
 
   assert.equal(result.reason, "damaged_image");
 });
+
+// A PNG with the given colour type and chunks before its image data.
+function pngWithColourType(colourType, ...chunks) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(32, 0);
+  header.writeUInt32BE(24, 4);
+  header[8] = 8;
+  header[9] = colourType;
+  return Buffer.concat([
+    pngSignature(),
+    pngChunk("IHDR", header),
+    ...chunks.map(([type, length]) => pngChunk(type, Buffer.alloc(length, 1))),
+    pngChunk("IDAT", Buffer.from([0x78, 0x9c, 0x01, 0x02])),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("keeps one PNG ancillary chunk of each type, with its exact length", () => {
+  const colour = [
+    ["gAMA", 4],
+    ["cHRM", 32],
+    ["sRGB", 1],
+  ];
+  const palette = ["PLTE", 6];
+  const plain = pngWithColourType(2);
+  const late = Buffer.concat([
+    plain.subarray(0, -12),
+    pngChunk("gAMA", Buffer.alloc(4, 1)),
+    plain.subarray(-12),
+  ]);
+
+  for (const [original, expected] of [
+    [pngWithColourType(2, ...colour), pngWithColourType(2, ...colour)],
+    [pngWithColourType(2, ["gAMA", 5]), plain],
+    [pngWithColourType(2, ["cHRM", 33]), plain],
+    [pngWithColourType(2, ["sRGB", 0]), plain],
+    [
+      pngWithColourType(2, ["gAMA", 4], ["gAMA", 4]),
+      pngWithColourType(2, ["gAMA", 4]),
+    ],
+    [late, plain],
+    // The transparency chunk depends on the colour type and the palette.
+    [pngWithColourType(0, ["tRNS", 2]), pngWithColourType(0, ["tRNS", 2])],
+    [pngWithColourType(0, ["tRNS", 3]), pngWithColourType(0)],
+    [pngWithColourType(2, ["tRNS", 6]), pngWithColourType(2, ["tRNS", 6])],
+    [pngWithColourType(2, ["tRNS", 7]), plain],
+    [
+      pngWithColourType(3, palette, ["tRNS", 2]),
+      pngWithColourType(3, palette, ["tRNS", 2]),
+    ],
+    [pngWithColourType(3, palette, ["tRNS", 3]), pngWithColourType(3, palette)],
+    [pngWithColourType(6, ["tRNS", 2]), pngWithColourType(6)],
+  ]) {
+    assert.deepEqual(cleanedBytes(original, "png", "image/png"), expected);
+  }
+});
+
+test("refuses a PNG with a malformed palette", () => {
+  for (const chunks of [
+    [["PLTE", 0]],
+    [["PLTE", 7]],
+    [["PLTE", 769]],
+    [["PLTE", 771]],
+    [
+      ["PLTE", 6],
+      ["PLTE", 6],
+    ],
+  ]) {
+    assert.equal(
+      refusal({
+        bytes: pngWithColourType(3, ...chunks),
+        fileName: "portada.png",
+        mimeType: "image/png",
+      }).reason,
+      "damaged_image",
+    );
+  }
+});
+
+test("keeps only the first JFIF segment and only without a thumbnail", () => {
+  const reference = jpegImage({ width: 32, height: 24 });
+  const withoutHeader = Buffer.concat([
+    reference.subarray(0, 2),
+    reference.subarray(20),
+  ]);
+  const jfif = (width, height, extraLength) => {
+    const data = Buffer.alloc(14 + 3 * width * height + extraLength, 1);
+    data.write("JFIF\0", 0, "latin1");
+    data[12] = width;
+    data[13] = height;
+    return { marker: 0xe0, data };
+  };
+  const only = (segment) => {
+    const bytes = jpegImage({ width: 32, height: 24, metadata: [segment] });
+    return Buffer.concat([bytes.subarray(0, 2), bytes.subarray(20)]);
+  };
+
+  for (const [original, expected] of [
+    [only(jfif(0, 0, 0)), only(jfif(0, 0, 0))],
+    [only(jfif(0, 0, 9)), withoutHeader],
+    [only(jfif(2, 2, 0)), withoutHeader],
+    [
+      jpegImage({ width: 32, height: 24, metadata: [jfif(0, 0, 0)] }),
+      reference,
+    ],
+  ]) {
+    assert.deepEqual(cleanedBytes(original, "jpg", "image/jpeg"), expected);
+  }
+});
+
+const quantizationTable = (precision) =>
+  Buffer.concat([
+    Buffer.from([precision << 4]),
+    Buffer.alloc(64 * (precision + 1), 1),
+  ]);
+const huffmanTable = Buffer.concat([
+  Buffer.from([0x00, 2]),
+  Buffer.alloc(15),
+  Buffer.from([1, 2]),
+]);
+
+for (const { name, marker, valid, invalid } of [
+  {
+    name: "quantization",
+    marker: 0xdb,
+    valid: [
+      quantizationTable(0),
+      quantizationTable(1),
+      Buffer.concat([quantizationTable(0), quantizationTable(1)]),
+    ],
+    invalid: [
+      Buffer.alloc(0),
+      quantizationTable(0).subarray(1),
+      Buffer.concat([quantizationTable(0), Buffer.from("hidden")]),
+    ],
+  },
+  {
+    name: "Huffman",
+    marker: 0xc4,
+    valid: [huffmanTable, Buffer.concat([huffmanTable, huffmanTable])],
+    invalid: [
+      Buffer.alloc(0),
+      huffmanTable.subarray(0, -1),
+      Buffer.concat([huffmanTable, Buffer.from("hidden")]),
+      Buffer.alloc(17 + 16 * 255, 255),
+    ],
+  },
+  {
+    name: "arithmetic conditioning",
+    marker: 0xcc,
+    valid: [Buffer.alloc(2), Buffer.alloc(4)],
+    invalid: [Buffer.alloc(0), Buffer.alloc(3)],
+  },
+  {
+    name: "restart interval",
+    marker: 0xdd,
+    valid: [Buffer.alloc(2)],
+    invalid: [Buffer.alloc(0), Buffer.alloc(3)],
+  },
+]) {
+  test(`requires the exact length of a JPEG ${name} segment`, () => {
+    const withSegment = (data) =>
+      jpegImage({ width: 32, height: 24, metadata: [{ marker, data }] });
+
+    for (const data of valid) {
+      const original = withSegment(data);
+      assert.deepEqual(cleanedBytes(original, "jpg", "image/jpeg"), original);
+    }
+    for (const data of invalid) {
+      assert.equal(
+        refusal({
+          bytes: withSegment(data),
+          fileName: "foto.jpg",
+          mimeType: "image/jpeg",
+        }).reason,
+        "damaged_image",
+      );
+    }
+  });
+}
+
+test("refuses a JPEG scan header with bytes after its components", () => {
+  const original = jpegImage({ width: 32, height: 24 });
+  const scan = original.indexOf(Buffer.from([0xff, 0xda]));
+  const bytes = Buffer.concat([
+    original.subarray(0, scan),
+    Buffer.from([0xff, 0xda, 0, 13]),
+    original.subarray(scan + 4, scan + 14),
+    Buffer.from([1]),
+    original.subarray(scan + 14),
+  ]);
+
+  assert.equal(
+    refusal({ bytes, fileName: "foto.jpg", mimeType: "image/jpeg" }).reason,
+    "damaged_image",
+  );
+});
+
+test("keeps one WebP alpha chunk, between its canvas and its lossy frame", () => {
+  const canvas = webpExtendedImage({ width: 32, height: 24 }).subarray(12, 30);
+  const lossy = webpLossyImage({ width: 32, height: 24 }).subarray(12);
+  const lossless = webpLosslessImage({ width: 32, height: 24 }).subarray(12);
+  const alpha = (length) => webpChunk("ALPH", Buffer.alloc(length, 1));
+  const kept = webpFileFromChunks([canvas, alpha(8), lossy]);
+
+  for (const [original, expected] of [
+    [kept, kept],
+    [webpFileFromChunks([canvas, alpha(8), alpha(9), lossy]), kept],
+    [
+      webpFileFromChunks([canvas, lossy, alpha(8)]),
+      webpFileFromChunks([canvas, lossy]),
+    ],
+    [webpFileFromChunks([alpha(8), lossy]), webpFileFromChunks([lossy])],
+  ]) {
+    assert.deepEqual(cleanedBytes(original, "webp", "image/webp"), expected);
+  }
+  assert.equal(
+    refusal({
+      bytes: webpFileFromChunks([canvas, alpha(8), lossless]),
+      fileName: "foto.webp",
+      mimeType: "image/webp",
+    }).reason,
+    "damaged_image",
+  );
+});
+
+// The checks compare only the reason or a boolean: a failed comparison would
+// print the whole image.
+const maximumImageParts = 65_536;
+
+test("limits the parts of a PNG", () => {
+  const base = pngImage({ width: 32, height: 24 });
+  const emptyData = pngChunk("IDAT", Buffer.alloc(0));
+  // The header, the first image data chunk and the end chunk are parts too.
+  const withParts = (count) =>
+    Buffer.concat([
+      base.subarray(0, -12),
+      Buffer.alloc((count - 3) * emptyData.length, emptyData),
+      base.subarray(-12),
+    ]);
+  const accepted = withParts(maximumImageParts);
+
+  assert.ok(cleanedBytes(accepted, "png", "image/png").equals(accepted));
+  assert.equal(
+    prepareImageAttachment({
+      bytes: withParts(maximumImageParts + 1),
+      fileName: "portada.png",
+      mimeType: "image/png",
+    }).refusal?.reason,
+    "damaged_image",
+  );
+});
+
+test("limits the parts of a JPEG", () => {
+  const base = jpegImage({ width: 32, height: 24 });
+  const restart = Buffer.from([0xff, 0xdd, 0, 4, 0, 1]);
+  // JFIF, the frame, the scan header, its data and the end marker are parts too.
+  const withParts = (count) =>
+    Buffer.concat([
+      base.subarray(0, 2),
+      Buffer.alloc((count - 5) * restart.length, restart),
+      base.subarray(2),
+    ]);
+  const accepted = withParts(maximumImageParts);
+
+  assert.ok(cleanedBytes(accepted, "jpg", "image/jpeg").equals(accepted));
+  assert.equal(
+    prepareImageAttachment({
+      bytes: withParts(maximumImageParts + 1),
+      fileName: "foto.jpg",
+      mimeType: "image/jpeg",
+    }).refusal?.reason,
+    "damaged_image",
+  );
+});

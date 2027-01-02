@@ -280,6 +280,10 @@ El [pont de Telegram](../../../packages/telegram-pi-bridge/README.md#pont-de-tel
 defineix els formats i límits d'entrada. El servei descarrega les imatges quan
 executa la instrucció. Valida les capçaleres sense descodificar cap píxel i treu
 les metadades; en aquesta neteja pot conservar un perfil de color de fins a 64 KiB.
+Dels blocs que formen la imatge, només en conserva els que tenen la mida que
+defineix el format; treu els opcionals que no la compleixen i la miniatura JFIF.
+Refusa la imatge si el bloc incorrecte és imprescindible per descodificar-la o si
+s'han de conservar més de 65.536 blocs.
 Només les imatges netes arriben al worktree i al model. El sandbox aplica
 l'orientació EXIF si cal i redueix les imatges fins a un màxim de 2.400 px al
 costat llarg i 2 MiB per fitxer (`attachments/scale.mjs`).
