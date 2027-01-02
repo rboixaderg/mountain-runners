@@ -12,6 +12,7 @@ import {
   closeSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -197,7 +198,7 @@ function runUpdate(
     repository = app.repository,
     runner,
     getuid = () => 0,
-    checkoutUid = 0,
+    ownerOf = () => 0,
     statfs = () => ({ bsize: 4096, bavail: 1024 ** 2 }),
     umask,
   } = {},
@@ -221,7 +222,7 @@ function runUpdate(
     statfs,
     now: () => timestamp,
     getuid,
-    statFile: (path) => ({ ...statSync(path), uid: checkoutUid }),
+    statFile: (path) => ({ ...lstatSync(path), uid: ownerOf(path) }),
     write: (text) => {
       output.stdout += text;
     },
@@ -1025,19 +1026,100 @@ test("covers every path the sandbox Containerfile copies", () => {
   assert.equal(imageInputs.includes("pnpm-workspace.yaml"), true);
 });
 
-test("refuses a checkout that is not owned by root", (context) => {
+const unsafeCheckouts = [
+  {
+    name: "a checkout that is not owned by root",
+    owned: (app) => app.repository,
+    reason: "is not owned by root (uid 0)",
+  },
+  {
+    name: "a file of the checkout that is not owned by root",
+    owned: (app) => join(app.repository, "tools/server/agent/README.md"),
+    reason: "is not owned by root (uid 0)",
+  },
+  {
+    name: "a parent directory that is not owned by root",
+    owned: (app) => app.root,
+    reason: "is not owned by root (uid 0)",
+  },
+  {
+    name: "a checkout that its group can write",
+    writable: (app) => app.repository,
+    mode: 0o775,
+  },
+  {
+    name: "a file that others can write",
+    writable: (app) => join(app.repository, "tools/server/agent/README.md"),
+    mode: 0o646,
+  },
+  {
+    name: "a Git directory that its group can write",
+    writable: (app) => join(app.repository, ".git/refs"),
+    mode: 0o775,
+  },
+  {
+    name: "a parent directory that its group can write",
+    writable: (app) => app.root,
+    mode: 0o770,
+  },
+];
+
+for (const { name, owned, writable, mode, reason } of unsafeCheckouts) {
+  test(`refuses ${name}`, (context) => {
+    const app = createInstallation(context);
+    writeRevision(app.installRoot, app.installed);
+    const target = advance(app);
+    const unsafePath = realpathSync((owned ?? writable)(app));
+    if (writable !== undefined) {
+      chmodSync(unsafePath, mode);
+    }
+
+    const result = runUpdate(app, {
+      argv: ["--commit", target],
+      ownerOf: (path) => (owned !== undefined && path === unsafePath ? 501 : 0),
+    });
+
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(
+      result.stderr,
+      `Refusing ${realpathSync(app.repository)}: another user could rewrite the code that root runs:\n` +
+        `  ${unsafePath} ${reason ?? "is writable by its group or by others"}`,
+    );
+    assertServiceUntouched(result.calls);
+    assertNotUpdated(app);
+  });
+}
+
+test("accepts a checkout below a sticky directory and with links", (context) => {
   const app = createInstallation(context);
   writeRevision(app.installRoot, app.installed);
   const target = advance(app);
+  // Sticky: another user cannot replace an entry that root owns.
+  chmodSync(app.root, 0o1777);
+  symlinkSync("missing-target", join(app.repository, "untracked-link"));
+
+  const result = runUpdate(app, { argv: ["--commit", target] });
+
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test("refuses a checkout whose Git directory lives elsewhere", (context) => {
+  const app = createInstallation(context);
+  writeRevision(app.installRoot, app.installed);
+  const target = advance(app);
+  const linked = join(app.root, "linked");
+  git(app.repository, ["worktree", "add", "--quiet", "--detach", linked]);
 
   const result = runUpdate(app, {
     argv: ["--commit", target],
-    checkoutUid: 501,
+    repository: linked,
   });
 
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /not owned by root \(uid 0\)/u);
+  assert.match(result.stderr, /\.git is not a directory/u);
   assertServiceUntouched(result.calls);
+  assertNotUpdated(app);
 });
 
 test("refuses to run as another identity", (context) => {

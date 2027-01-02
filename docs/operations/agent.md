@@ -296,6 +296,8 @@ que controla la persona operadora, mai del clon que escriu el servei. Al VPS:
 
 ```sh
 cd <clon-de-la-persona-operadora>   # no el clon del servei
+sudo namei -l "$PWD"   # tot de root, i cap directori amb escriptura de grup o altres
+sudo find . \( ! -user root -o ! -type l -perm /022 \) -print   # ha de sortir buit
 sudo git fetch origin main
 sudo git checkout --detach origin/main
 sudo git status --porcelain   # ha de sortir buit
@@ -305,8 +307,17 @@ sudo git log --oneline -1 origin/main
 L'ordre que s'executa és la dels fitxers del clon, per això cal situar-lo al
 commit revisat i comprovar que no hi ha canvis locals ni fitxers sense seguiment. L'ordre refusa com a `--repository` qualsevol ruta que, un cop resolts els
 enllaços, visqui dins de `/var/lib/mountain-runners-agent`, inclòs el clon del
-servei: l'escriu l'agent i no és mai la font d'una instal·lació. També refusa un
-clon que no sigui de root i una execució que no sigui de root.
+servei: l'escriu l'agent i no és mai la font d'una instal·lació. També refusa una
+execució que no sigui de root i un clon on pugui escriure algú altre: el clon,
+el seu `.git`, tots els fitxers i els directoris superiors han de ser de root i
+sense escriptura per al grup ni per a altres. Només admet l'escriptura en un
+directori superior amb _sticky bit_. El clon ha de tenir el seu propi directori
+`.git`; un worktree enllaçat no serveix.
+
+Les dues primeres ordres no es poden ometre encara que l'ordre repeteixi la
+comprovació: si algú ja hagués reescrit el clon, també podria haver tret el
+control. Si surt alguna ruta, no executis res del clon. Torna'l a clonar en un
+directori on només pugui escriure root.
 
 **Executar l'ordre.** Des del clon i amb el commit revisat de `main`. Els dos
 commits s'escriuen sencers, amb 40 caràcters hexadecimals: `git rev-parse
@@ -417,8 +428,10 @@ volum d'11 GiB pot quedar-se sense espai encara que hi càpiga la imatge acabada
 2. Calcula el SHA-256 de `sandbox.tar`. Transfereix-lo a un directori temporal
    privat del disc arrel del VPS, fora del volum de l'agent. Verifica-hi el
    mateix SHA-256 abans d'importar-lo. Comprova que l'arrel té marge per al tar
-   i els temporals de càrrega, i que el volum de treball pot allotjar les dues
-   imatges. Si no hi ha marge, no aturis el servei ni retiris la imatge activa.
+   i els temporals de càrrega, i que el volum de treball pot allotjar la
+   importació, d'uns 2 GB. La primera arrencada necessita
+   [més espai](#preparar-la-imatge-nova-abans-darrencar). Si no hi ha marge, no
+   aturis el servei ni retiris la imatge activa.
 3. Sense aturar el servei, importa l'arxiu al magatzem rootless de
    `mountain-agent`. Usa la funció `pm` de l'apartat següent amb
    `PM_TMPDIR=/var/tmp`, perquè els temporals de càrrega no omplin el volum de
@@ -437,9 +450,8 @@ volum d'11 GiB pot quedar-se sense espai encara que hi càpiga la imatge acabada
    que al build al VPS, i executa l'actualitzador amb `--image-rebuilt`.
    No reiniciïs el servei entre el canvi de configuració i l'actualització.
    Esborra el tar temporal quan hagis verificat la importació.
-5. Quan el servei nou funcioni, desa la imatge anterior com a arxiu a les còpies
-   i retira-la amb `pm rmi --no-prune "$IMATGE_ACTUAL"`. Cada imatge ocupa uns
-   3 GB i el volum de treball no n'admet tres a la importació següent.
+5. Abans d'arrencar el servei,
+   [prepara la imatge nova](#preparar-la-imatge-nova-abans-darrencar).
 
 ##### Construir al VPS amb espai suficient
 
@@ -475,8 +487,13 @@ COMMIT='sha-complet-del-commit-revisat'
 IMATGE_ACTUAL='localhost/mountain-agent:commit-instal·lat'
 IMATGE_NOVA='localhost/mountain-agent:commit-revisat'
 pm() {
+  # Amb el servei en marxa el directori ja existeix. Si la unitat temporal el
+  # declarés, systemd l'esborraria en acabar i el servei el perdria.
+  local runtime=()
+  systemctl is-active --quiet mountain-agent ||
+    runtime=(-p RuntimeDirectory=mountain-runners-agent -p RuntimeDirectoryMode=0700)
   systemd-run --pipe --wait --quiet --uid=mountain-agent --gid=mountain-agent \
-    -p RuntimeDirectory=mountain-runners-agent -p RuntimeDirectoryMode=0700 \
+    "${runtime[@]}" \
     -E HOME=$A -E TMPDIR="${PM_TMPDIR:-$A/tmp}" \
     -E XDG_RUNTIME_DIR=/run/mountain-runners-agent \
     --working-directory="${WD:-$A}" podman --remote=false --cgroup-manager=cgroupfs "$@"
@@ -535,6 +552,38 @@ només n'afirma la construcció: l'ordre no construeix mai res.
 # Amb la mateixa funció pm de la caixa anterior.
 pm images --digests
 ```
+
+##### Preparar la imatge nova abans d'arrencar
+
+El sandbox s'executa amb `--userns=keep-id`. La primera vegada que arrenca amb
+una imatge, Podman en fa una altra còpia al volum de treball, de gairebé 3 GB,
+i hi pot trigar més d'un minut i mig. Si no hi cap, el volum s'omple i el primer
+torn falla; el journal pot mostrar només `modelProviderFailed`.
+
+Amb el servei aturat i l'ordre d'actualització acabada, usa la mateixa funció
+`pm`:
+
+1. Si la imatge anterior encara és al magatzem, desa-la a les còpies, comprova
+   l'arxiu i retira-la. La seva còpia desapareix amb ella:
+
+   ```sh
+   ARXIU="$B/mountain-agent-${IMATGE_ACTUAL##*:}.oci.tar"
+   test ! -e "$ARXIU"
+   PM_TMPDIR=/var/tmp pm save --format oci-archive "$IMATGE_ACTUAL" > "$ARXIU"
+   chmod 0600 "$ARXIU"
+   tar -tf "$ARXIU" > /dev/null
+   pm rmi --no-prune "$IMATGE_ACTUAL"
+   ```
+
+2. Comprova que queden almenys 4 GB lliures i fes la primera arrencada amb el
+   mateix espai d'usuaris que el sandbox:
+
+   ```sh
+   df -h "$A"
+   pm run --rm --pull=never --userns=keep-id --network=none --read-only \
+     "$IMATGE_NOVA" node --version
+   df -h "$A"
+   ```
 
 #### Abans d'arrencar després d'una actualització
 
