@@ -1139,6 +1139,76 @@ for (const [name, prepare, options] of [
   });
 }
 
+for (const mergeableState of ["behind", "clean"]) {
+  for (const [name, change, expected] of [
+    [
+      "newer work arrives",
+      (scenario) => {
+        scenario.newerWork.value = true;
+      },
+      mergeReports.newerWork(target),
+    ],
+    [
+      "a newer notice is delivered",
+      (scenario) => {
+        scenario.deliverPreview(
+          deliveredPreviewRow({ commitSha: "c".repeat(40), notice: 801 }),
+        );
+      },
+      mergeReports.staleNotice,
+    ],
+    [
+      "the preview is withdrawn",
+      (scenario) => scenario.clearPreview(),
+      mergeReports.staleNotice,
+    ],
+    [
+      "the notice points to another commit",
+      (scenario) => {
+        scenario.deliverPreview(
+          deliveredPreviewRow({ commitSha: "c".repeat(40) }),
+        );
+      },
+      mergeReports.noDeliveredPreview,
+    ],
+    [
+      "another merge of the pull request starts",
+      (scenario) => {
+        scenario.store.begin({
+          updateIdentifier: 40,
+          sessionKey,
+          authorIdentifier: memberIdentifier,
+          pullRequestNumber,
+          commitSha: commit,
+        });
+      },
+      mergeReports.alreadyInProgress(target),
+    ],
+  ]) {
+    test(`pressing the button on a ${mergeableState} branch does nothing when ${name} during the GitHub read`, async (context) => {
+      const github = mergeGithub({
+        pullRequest: openPullRequest({ mergeableState }),
+      });
+      const scenario = setup(context, { github });
+      scenario.deliverPreview();
+      const { getPullRequest } = github;
+      github.getPullRequest = async (...parameters) => {
+        const pullRequest = await getPullRequest.apply(github, parameters);
+        change(scenario);
+        return pullRequest;
+      };
+
+      const result = await publish(scenario);
+
+      assert.deepEqual(result, { outcome: "merge_context", report: expected });
+      assert.deepEqual(scenario.synchronization.calls, []);
+      assert.deepEqual(scenario.attempts, []);
+      assert.equal(storedQuestion(scenario), undefined);
+      assert.deepEqual(scenario.github.merges, []);
+    });
+  }
+}
+
 test("pressing the button on an up to date branch asks the question and never synchronises", async (context) => {
   const scenario = setup(context);
   scenario.deliverPreview();

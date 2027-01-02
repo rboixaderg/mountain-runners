@@ -744,6 +744,60 @@ export function createMergeRequests({
     );
   }
 
+  function isCurrentNotice(request, delivered) {
+    return delivered?.notice_message_identifier === request.messageIdentifier;
+  }
+
+  function refuseStaleNotice(request) {
+    return refuse(request, refusals.staleNotice, mergeReports.staleNotice);
+  }
+
+  function openRequestRefusal(request, target) {
+    if (!store.hasOpenRequest(target.pullRequestNumber)) return null;
+    return refuse(
+      request,
+      refusals.alreadyInProgress,
+      mergeReports.alreadyInProgress(target),
+      target,
+    );
+  }
+
+  /**
+   * The live reads awaited GitHub, so the delivered preview and the work of the
+   * topic are read again before acting: a newer notice, another pull request or
+   * commit, or newer work refuses instead of acting on a state the person no
+   * longer confirmed. Returns the refusal, or null when nothing changed.
+   */
+  function recheckDelivered(
+    request,
+    command,
+    delivered,
+    target,
+    { requireAfterNotice = false } = {},
+  ) {
+    const current = findDeliveredPreview(request.sessionKey) ?? undefined;
+    const rechecked = resolveDelivered(request, command, current);
+    if (rechecked.answer) {
+      return rechecked.answer;
+    }
+    if (requireAfterNotice && predatesNotice(request, current)) {
+      return refusePredating(request, rechecked.target);
+    }
+    if (
+      current.notice_message_identifier !==
+        delivered.notice_message_identifier ||
+      rechecked.target.pullRequestNumber !== target.pullRequestNumber ||
+      rechecked.target.commit !== target.commit
+    ) {
+      return refuse(
+        request,
+        refusals.noDeliveredPreview,
+        mergeReports.noDeliveredPreview,
+      );
+    }
+    return null;
+  }
+
   async function mergeDelivered(
     request,
     command,
@@ -784,41 +838,16 @@ export function createMergeRequests({
       );
     }
 
-    // The live reads awaited GitHub. Immediately before the durable request and
-    // the PUT, the delivered preview and the work of the topic are read again:
-    // a newer notice, another pull request or commit, or newer work refuses
-    // instead of merging a state the person no longer confirmed.
-    const current = findDeliveredPreview(request.sessionKey) ?? undefined;
-    const rechecked = resolveDelivered(request, command, current);
-    if (rechecked.answer) {
-      return rechecked.answer;
-    }
-    if (requireAfterNotice && predatesNotice(request, current)) {
-      return refusePredating(request, rechecked.target);
-    }
-    if (
-      current.notice_message_identifier !==
-        delivered.notice_message_identifier ||
-      rechecked.target.pullRequestNumber !== target.pullRequestNumber ||
-      rechecked.target.commit !== target.commit
-    ) {
-      return refuse(
-        request,
-        refusals.noDeliveredPreview,
-        mergeReports.noDeliveredPreview,
-      );
-    }
+    // Immediately before the durable request and the PUT.
+    const changed = recheckDelivered(request, command, delivered, target, {
+      requireAfterNotice,
+    });
+    if (changed !== null) return changed;
     // A behind branch never merges from this request: it is prepared and the
     // person asks again after the new preview.
     if (behind) {
-      if (store.hasOpenRequest(target.pullRequestNumber)) {
-        return refuse(
-          request,
-          refusals.alreadyInProgress,
-          mergeReports.alreadyInProgress(target),
-          target,
-        );
-      }
+      const inProgress = openRequestRefusal(request, target);
+      if (inProgress !== null) return inProgress;
       return synchronize(request, target, mergeState.pullRequest, signal);
     }
 
@@ -971,9 +1000,7 @@ export function createMergeRequests({
    */
   async function publishFromNotice(request, signal) {
     const delivered = findDeliveredPreview(request.sessionKey) ?? undefined;
-    if (delivered?.notice_message_identifier !== request.messageIdentifier) {
-      return refuse(request, refusals.staleNotice, mergeReports.staleNotice);
-    }
+    if (!isCurrentNotice(request, delivered)) return refuseStaleNotice(request);
     const denied = await membershipRefusal(request, signal);
     if (denied !== null) return denied;
     // The topic-wide work guard includes this publication's unreported CI.
@@ -987,14 +1014,8 @@ export function createMergeRequests({
     }
     const { target, answer } = resolveDelivered(request, {}, delivered);
     if (answer) return answer;
-    if (store.hasOpenRequest(target.pullRequestNumber)) {
-      return refuse(
-        request,
-        refusals.alreadyInProgress,
-        mergeReports.alreadyInProgress(target),
-        target,
-      );
-    }
+    const inProgress = openRequestRefusal(request, target);
+    if (inProgress !== null) return inProgress;
     let live;
     try {
       live = await readMergeState(target, signal);
@@ -1014,9 +1035,6 @@ export function createMergeRequests({
     if (live.refusal === refusals.alreadyMerged) {
       return alreadyMergedAnswer(request, target, live.pullRequest);
     }
-    if (live.refusal === refusals.behind) {
-      return synchronize(request, target, live.pullRequest, signal);
-    }
     if (live.refusal === refusals.checksNotGreen) {
       // A check that is still running asks the person to press again. One that
       // ended another way is a refusal.
@@ -1030,13 +1048,25 @@ export function createMergeRequests({
         target,
       );
     }
-    if (live.refusal !== null) {
+    const behind = live.refusal === refusals.behind;
+    if (live.refusal !== null && !behind) {
       return refuse(
         request,
         live.refusal,
         refusalTexts[live.refusal](target),
         target,
       );
+    }
+    // Immediately before the synchronisation or the question.
+    if (!isCurrentNotice(request, findDeliveredPreview(request.sessionKey))) {
+      return refuseStaleNotice(request);
+    }
+    const changed =
+      recheckDelivered(request, {}, delivered, target) ??
+      openRequestRefusal(request, target);
+    if (changed !== null) return changed;
+    if (behind) {
+      return synchronize(request, target, live.pullRequest, signal);
     }
     try {
       return await askQuestion(request, delivered, target, { signal });
