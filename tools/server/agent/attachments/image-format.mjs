@@ -7,7 +7,8 @@
 // The three formats are the only ones the service accepts. A file whose
 // structure cannot be parsed is refused by the caller instead of being guessed:
 // checksums are verified where the container defines one and the whole file
-// must be consumed by its structure.
+// must be consumed by its structure. What is kept must also have the length its
+// format defines, so a kept container cannot carry other data.
 
 const imageTypes = {
   jpeg: "jpeg",
@@ -16,21 +17,19 @@ const imageTypes = {
 };
 
 const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-// Only the chunks that are part of the image itself survive inspection. Every
-// other ancillary chunk is metadata, including private and standard chunks the
-// list does not need (pHYs, eXIf, text and time chunks). The colour profile
-// (iCCP) is decided apart, in `readPngStructure`.
-const pngKeptChunks = new Set([
-  "IHDR",
-  "PLTE",
-  "IDAT",
-  "IEND",
-  "tRNS",
-  "gAMA",
-  "cHRM",
-  "sRGB",
+// Only the chunks that are part of the image itself survive inspection: these
+// ones, and the ancillary chunks that `readPngStructure` accepts. Every other
+// ancillary chunk is metadata, including private and standard chunks the image
+// does not need (pHYs, eXIf, text and time chunks).
+const pngCriticalChunks = new Set(["IHDR", "PLTE", "IDAT", "IEND"]);
+// The payload length of the ancillary chunks that have a fixed one.
+const pngAncillaryLengths = new Map([
+  ["gAMA", 4],
+  ["cHRM", 32],
+  ["sRGB", 1],
 ]);
-const webpKeptChunks = new Set(["VP8X", "VP8 ", "VP8L", "ALPH"]);
+const pngMaximumPaletteEntries = 256;
+const webpKeptChunks = new Set(["VP8X", "VP8 ", "VP8L"]);
 const webpAnimationFlag = 0x02;
 const webpExifFlag = 0x08;
 const webpXmpFlag = 0x04;
@@ -39,6 +38,9 @@ const webpIccFlag = 0x20;
 // the colours. Its contents are not inspected, so its size is bounded: a larger
 // profile is removed.
 const maximumProfileBytes = 64 * 1024;
+// Each kept part costs one object, and a part can be a few bytes long. A 20 MiB
+// PNG with 1 KiB data chunks has about 20,000 parts.
+const maximumImageParts = 65_536;
 // Structural segments of a JPEG. APP0 and APP2 are kept only when they carry
 // JFIF or an ICC profile; every other APP segment and COM are metadata.
 const jpegApp0Marker = 0xe0;
@@ -132,13 +134,16 @@ function isJpegProfileSegment(marker, bytes, payloadStart, segmentLength) {
   );
 }
 
+// The JFIF header without its optional thumbnail.
+const jpegJfifSegmentLength = 16;
+
 // Whether a marker segment belongs to the image. Anything else is metadata and
-// is removed, including APP2 multi-picture files that embed a thumbnail with
-// its own EXIF data.
+// is removed, including a JFIF thumbnail and the APP2 multi-picture files that
+// embed one with its own EXIF data.
 function isJpegKeptSegment(marker, bytes, payloadStart, segmentLength) {
   if (marker === jpegApp0Marker) {
     return (
-      segmentLength >= 16 &&
+      segmentLength === jpegJfifSegmentLength &&
       readAscii(bytes, payloadStart, jpegJfifSignature.length) ===
         jpegJfifSignature
     );
@@ -147,6 +152,52 @@ function isJpegKeptSegment(marker, bytes, payloadStart, segmentLength) {
     return isJpegProfileSegment(marker, bytes, payloadStart, segmentLength);
   }
   return jpegKeptMarkers.has(marker);
+}
+
+// Whether the tables of a DQT or DHT segment fill its payload exactly.
+// `tableLength` returns the length of the table that starts at an offset.
+function jpegTablesFillSegment(start, end, tableLength) {
+  let offset = start;
+  while (offset < end) {
+    offset += tableLength(offset);
+  }
+  return start < end && offset === end;
+}
+
+// Whether a structural segment has the length its contents define. A decoder
+// refuses these segments too, so the image is refused instead of stripped. The
+// frame header is checked where its dimensions are read.
+function hasValidJpegSegmentLength(marker, bytes, payloadStart, payloadEnd) {
+  const length = payloadEnd - payloadStart;
+  switch (marker) {
+    case 0xdb:
+      return jpegTablesFillSegment(
+        payloadStart,
+        payloadEnd,
+        // The high half of the first byte selects 8-bit or 16-bit values.
+        (offset) => 1 + (bytes[offset] >> 4 === 0 ? 64 : 128),
+      );
+    case 0xc4:
+      return jpegTablesFillSegment(payloadStart, payloadEnd, (offset) => {
+        if (offset + 17 > payloadEnd) {
+          return Infinity;
+        }
+        let symbolCount = 0;
+        for (let index = 1; index <= 16; index += 1) {
+          symbolCount += bytes[offset + index];
+        }
+        return symbolCount <= 256 ? 17 + symbolCount : Infinity;
+      });
+    case 0xcc:
+      return length > 0 && length % 2 === 0;
+    case 0xda:
+      return length >= 6 && length === 4 + 2 * bytes[payloadStart];
+    case 0xdc:
+    case 0xdd:
+      return length === 2;
+    default:
+      return true;
+  }
 }
 
 /** The container type of the image, from its signature, or null. */
@@ -167,15 +218,29 @@ export function detectImageType(bytes) {
   return null;
 }
 
+// Whether a transparency chunk matches the colour type and the palette.
+function isPngTransparencyLength(length, colourType, paletteEntries) {
+  if (colourType === 0) {
+    return length === 2;
+  }
+  if (colourType === 2) {
+    return length === 6;
+  }
+  return colourType === 3 && length > 0 && length <= paletteEntries;
+}
+
 // Every chunk is bounded by the file and carries a valid CRC; the header comes
 // first with its exact length, image data is present and IEND closes the file.
-// The only colour profile kept is the first one, before the image data.
+// The only colour profile kept is the first one, before the image data. The
+// other ancillary chunks follow the same rule and need their exact length.
 function readPngStructure(bytes) {
   let offset = pngSignature.length;
   let dimensions = null;
   let hasImageData = false;
   let hasMetadata = false;
-  let hasProfileChunk = false;
+  let colourType = null;
+  let paletteEntries = 0;
+  const ancillaryTypes = new Set();
   const chunks = [];
   while (offset < bytes.length) {
     if (offset + 12 > bytes.length) {
@@ -202,19 +267,46 @@ function readPngStructure(bytes) {
       if (dimensions.width === 0 || dimensions.height === 0) {
         return null;
       }
+      colourType = bytes[offset + 17];
     } else if (chunkType === "IHDR") {
       return null;
     }
     if (chunkType === "IDAT") {
       hasImageData = true;
     }
-    let isKept = pngKeptChunks.has(chunkType);
-    if (chunkType === "iCCP") {
+    if (chunkType === "PLTE") {
+      if (
+        paletteEntries !== 0 ||
+        length === 0 ||
+        length % 3 !== 0 ||
+        length > pngMaximumPaletteEntries * 3
+      ) {
+        return null;
+      }
+      paletteEntries = length / 3;
+    }
+    let isKept = pngCriticalChunks.has(chunkType);
+    const isProfile = chunkType === "iCCP";
+    const isTransparency = chunkType === "tRNS";
+    if (isProfile || isTransparency || pngAncillaryLengths.has(chunkType)) {
+      let hasValidLength = length === pngAncillaryLengths.get(chunkType);
+      if (isProfile) {
+        hasValidLength = length <= maximumProfileBytes;
+      } else if (isTransparency) {
+        hasValidLength = isPngTransparencyLength(
+          length,
+          colourType,
+          paletteEntries,
+        );
+      }
       isKept =
-        !hasProfileChunk && !hasImageData && length <= maximumProfileBytes;
-      hasProfileChunk = true;
+        !ancillaryTypes.has(chunkType) && !hasImageData && hasValidLength;
+      ancillaryTypes.add(chunkType);
     }
     if (isKept) {
+      if (chunks.length === maximumImageParts) {
+        return null;
+      }
       chunks.push(bytes.subarray(offset, chunkEnd));
     } else {
       // An unknown critical chunk changes how the image must be decoded, so the
@@ -291,8 +383,10 @@ function readJpegStructure(bytes) {
   let scanCount = 0;
   let hasMetadata = false;
   let profileBytes = 0;
+  let hasJfif = false;
   while (offset < bytes.length) {
-    if (bytes[offset] !== 0xff) {
+    // One turn adds a segment and its scan at most.
+    if (bytes[offset] !== 0xff || pieces.length >= maximumImageParts) {
       return null;
     }
     const markerStart = offset;
@@ -338,12 +432,14 @@ function readJpegStructure(bytes) {
       return null;
     }
     const payloadStart = offset + 4;
-    const isKept = isJpegKeptSegment(
-      marker,
-      bytes,
-      payloadStart,
-      segmentLength,
-    );
+    if (!hasValidJpegSegmentLength(marker, bytes, payloadStart, segmentEnd)) {
+      return null;
+    }
+    const isJfif = marker === jpegApp0Marker;
+    const isKept =
+      isJpegKeptSegment(marker, bytes, payloadStart, segmentLength) &&
+      !(isJfif && hasJfif);
+    hasJfif ||= isJfif && isKept;
     const isProfile = isJpegProfileSegment(
       marker,
       bytes,
@@ -444,7 +540,8 @@ function inspectWebpLossless(bytes, payloadStart, chunkSize) {
 // The riff size must consume the file exactly, chunk padding included, and the
 // image needs exactly one frame. An extended file also carries a canvas that
 // must describe that same frame; animation is not accepted. Only structural
-// chunks are kept, so every other chunk is metadata. The only colour profile
+// chunks are kept, so every other chunk is metadata. The only alpha chunk kept
+// is the first one between the canvas and a lossy frame. The only colour profile
 // kept follows a VP8X header that announces it, and the header announces one
 // only when it is there.
 function readWebpStructure(bytes) {
@@ -462,6 +559,7 @@ function readWebpStructure(bytes) {
   let hasMetadata = false;
   let announcesProfile = false;
   let hasProfile = false;
+  let hasAlpha = false;
   let chunkIndex = 0;
   const chunks = [];
   while (offset < bytes.length) {
@@ -505,6 +603,10 @@ function readWebpStructure(bytes) {
         chunkSize <= maximumProfileBytes;
       hasProfile ||= isKept;
     }
+    if (fourcc === "ALPH") {
+      isKept = canvas !== null && frameCount === 0 && !hasAlpha;
+      hasAlpha ||= isKept;
+    }
     if (isKept) {
       chunks.push(bytes.subarray(offset, chunkEnd));
     } else {
@@ -512,6 +614,11 @@ function readWebpStructure(bytes) {
     }
     if (fourcc === "VP8 " || fourcc === "VP8L") {
       frameCount += 1;
+      // A lossless frame carries its own transparency, and only one frame is
+      // accepted, so the kept chunks are always few.
+      if (frameCount > 1 || (fourcc === "VP8L" && hasAlpha)) {
+        return null;
+      }
       frame =
         fourcc === "VP8 "
           ? inspectWebpFrame(bytes, payloadStart, chunkSize)
