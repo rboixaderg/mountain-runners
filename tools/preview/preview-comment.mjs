@@ -10,13 +10,17 @@ export const previewCommentMarker = "<!-- mountain-runners-preview -->";
 // confirmation.
 const retiredPreviewBody = `${previewCommentMarker}\nPreview retirada.`;
 
+// Anyone can comment on a public pull request, so the search has a limit. The
+// private agent reads at most the same number of pages.
+const maximumPageCount = 10;
+
 export async function findPreviewComment({
   base,
   headers,
   pullNumber,
   fetchImpl,
 }) {
-  for (let page = 1; ; page += 1) {
+  for (let page = 1; page <= maximumPageCount; page += 1) {
     const response = await fetchImpl(
       `${base}/issues/${pullNumber}/comments?per_page=100&page=${page}`,
       { headers },
@@ -34,6 +38,7 @@ export async function findPreviewComment({
     );
     if (found || comments.length < 100) return found;
   }
+  throw new Error("Preview comments pagination limit exceeded.");
 }
 
 /** A pull request that never had a preview comment has nothing to edit. */

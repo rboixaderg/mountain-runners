@@ -167,6 +167,9 @@ Quan una preview es retira, aquell mateix comentari passa a
 adreça ni cap commit, així que ningú no el llegeix com una preview a punt i
 l'agent no el confirma. Si la PR no té comentari del publicador no es fa cap
 escriptura, i el comentari d'una persona amb el marcador no es toca.
+La cerca llegeix com a màxim els primers 1.000 comentaris de la PR. Si n'hi ha
+1.000 o més i cap d'aquests és el del publicador, el job falla sense escriure
+cap comentari.
 Després d'intentar escriure el comentari, el publicador neteja les releases
 anteriors. Si no pot escriure el comentari, el job falla però la preview
 continua activa. Comprova'n l'estat abans de reexecutar el workflow.
