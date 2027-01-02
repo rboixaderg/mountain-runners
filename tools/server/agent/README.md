@@ -200,7 +200,9 @@ comprova que l'avís sigui el vigent de l'última publicació i llegeix l'estat 
 la PR. Si les comprovacions encara s'estan acabant, ho diu i demana tornar a
 prémer el botó d'aquí uns minuts. Si hi ha una versió més nova, una branca
 endarrerida o un bloqueig d'infraestructura, respon amb l'avís aplicable i no
-pregunta res.
+pregunta res. Després de llegir GitHub, i just abans de preguntar o de
+sincronitzar la branca, torna a comprovar que l'avís sigui el vigent, que el tema
+no tingui feina més nova i que la PR no tingui cap altra fusió en curs.
 
 Quan tot es compleix, el servei envia la pregunta fixa amb «Sí, publicar a
 producció» i «Cancel·lar», i la desa a `merge_questions` lligada a la persona, el
